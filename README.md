@@ -13,9 +13,13 @@
 ![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-blue)
 ![Flutter](https://img.shields.io/badge/Flutter-custom%20device-02569B)
 
-**[What you can do](#what-you-can-do-with-this-adapter)** · **[Quick start](#quick-start)** · **[Run](#run-your-app)** · **[Build IPA](#build-an-ios-ipa)** · **[Devices](#device-selection)** · **[IDE setup](#use-from-an-ide)** · **[How it works](#how-it-works)** · **[Troubleshooting](#troubleshooting)**
+**[What you can do](#what-you-can-do-with-this-adapter)** · **[Demo](#see-it-in-action)** · **[Quick start](#quick-start)** · **[Run](#run-your-app)** · **[Build IPA](#build-an-ios-ipa)** · **[Devices](#device-selection)** · **[IDE setup](#use-from-an-ide)** · **[How it works](#how-it-works)** · **[Troubleshooting](#troubleshooting)**
 
 <sub>Built for day-to-day Flutter development through simbox · No pub dependency · No project changes</sub>
+
+<p align="center">
+  <img src="assets/readme/hero-run-debug.gif" alt="Flutter iOS counter app running in the simbox simulator while Dart prints appear in the console" width="960">
+</p>
 
 </div>
 
@@ -37,6 +41,26 @@ Install it once for your Linux user account, then run any Flutter project from t
 - **Choose your simulator** — detect and register every x86sim iOS device, then launch the specific device you select.
 - **Boot on demand** — a stopped selected simulator can be started through your existing simbox launcher while Flutter builds.
 - **Verify everything quickly** — run `simbox-flutter-doctor` to check Flutter, x86sim, adapter hooks, configuration, and devices.
+
+## See it in action
+
+<p align="center">
+  <img src="assets/readme/rscode-debug-console.png" alt="RSCode showing a Flutter debug session connected to the iPhone 18 Pro Max simulator, with flutter: 0 and flutter: 1 prints in the Debug Console" width="100%">
+</p>
+<p align="center"><sub>RSCode Debug Console connected to the VM service, with live Dart prints.</sub></p>
+
+<table>
+  <tr>
+    <td width="38%" valign="top">
+      <img src="assets/readme/simulator-counter.png" alt="Flutter counter app running on an iPhone simulator with the counter showing 1">
+      <p align="center"><sub>The same app running on the simbox iOS simulator.</sub></p>
+    </td>
+    <td width="62%" valign="top">
+      <img src="assets/readme/build-ipa.png" alt="Terminal output of simbox-flutter-build-ipa building and verifying an iOS IPA">
+      <p align="center"><sub>One-command IPA build with structure verification and checksum.</sub></p>
+    </td>
+  </tr>
+</table>
 
 ## Quick start
 
@@ -230,7 +254,12 @@ simbox-flutter-adapter/
 │   ├── release.yml            # GitHub release for every v* tag
 │   └── tests.yml              # shell syntax and CLI smoke checks
 ├── assets/
-│   └── logo.svg
+│   ├── logo.svg
+│   └── readme/
+│       ├── hero-run-debug.gif
+│       ├── rscode-debug-console.png
+│       ├── simulator-counter.png
+│       └── build-ipa.png
 ├── adapter/
 │   ├── common.sh              # paths, device detection, shared helpers
 │   ├── ping.sh                # device readiness hook
