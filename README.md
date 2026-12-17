@@ -13,7 +13,7 @@
 ![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-blue)
 ![Flutter](https://img.shields.io/badge/Flutter-custom%20device-02569B)
 
-**[Quick start](#quick-start)** · **[Run](#run-your-app)** · **[Devices](#device-selection)** · **[IDE setup](#use-from-an-ide)** · **[How it works](#how-it-works)** · **[Troubleshooting](#troubleshooting)**
+**[What you can do](#what-you-can-do-with-this-adapter)** · **[Quick start](#quick-start)** · **[Run](#run-your-app)** · **[Devices](#device-selection)** · **[IDE setup](#use-from-an-ide)** · **[How it works](#how-it-works)** · **[Troubleshooting](#troubleshooting)**
 
 <sub>Built for day-to-day Flutter development through simbox · No pub dependency · No project changes</sub>
 
@@ -25,6 +25,17 @@
 Flutter does not normally provide an iOS simulator workflow on Linux. This adapter bridges that gap with Flutter’s custom-device mechanism: it discovers your x86sim iOS simulators, registers each one with Flutter, builds and installs your app, launches it, and mirrors Dart prints and errors to the terminal or Debug Console.
 
 Install it once for your Linux user account, then run any Flutter project from the terminal or from an IDE that uses Flutter devices.
+
+## What you can do with this adapter
+
+- **Develop Flutter iOS apps entirely on Linux** — build, install, launch, and debug your app in simbox without switching to a Mac.
+- **Run any Flutter project** — use one global command from any project directory, with no pub dependency and no project edits.
+- **Debug in your IDE** — select a simulator, launch with breakpoints, and continue execution through the normal Flutter debug adapter.
+- **Use hot reload and hot restart** — iterate quickly in the terminal or IDE while developing.
+- **See all output in the Debug Console** — Dart `print`, `debugPrint`, and Flutter errors are mirrored as `flutter: ...` lines.
+- **Choose your simulator** — detect and register every x86sim iOS device, then launch the specific device you select.
+- **Boot on demand** — a stopped selected simulator can be started through your existing simbox launcher while Flutter builds.
+- **Verify everything quickly** — run `simbox-flutter-doctor` to check Flutter, x86sim, adapter hooks, configuration, and devices.
 
 ## Quick start
 
