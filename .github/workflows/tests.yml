@@ -1,0 +1,25 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell syntax
+        run: |
+          bash -n install.sh uninstall.sh \
+            bin/simbox-flutter-debug bin/simbox-flutter-doctor \
+            adapter/*.sh
+
+      - name: Check CLI help
+        run: |
+          ./install.sh --help
+          ./bin/simbox-flutter-debug --help
