@@ -35,6 +35,8 @@ Install it once for your Linux user account, then run any Flutter project from t
 - **Develop Flutter iOS apps entirely on Linux** — build, install, launch, and debug your app in simbox without switching to a Mac.
 - **Run any Flutter project** — use one global command from any project directory, with no pub dependency and no project edits.
 - **Build an iOS IPA** — produce a `.ipa` through simbox, optionally sign and validate it with `--ship`.
+- **Archive debug symbols** — IPA builds package the build's `.dSYM` bundles beside the IPA with a `manifest.json` (opt out with `--no-dsyms`).
+- **Symbolicate a crash** — `simbox-flutter-symbolicate` turns hex addresses in an iOS crash log into function names using the packaged dSYMs.
 - **Build flavored apps** — select an Xcode scheme from the Flutter project's own Xcode project for IPA or simulator builds.
 - **Run a signing preflight** — check your Apple Developer and App Store Connect setup before starting a release build.
 - **Build a simulator-only app** — `simbox-flutter-build-simulator` builds the app for direct install on a simulator, without packaging an IPA.
@@ -220,6 +222,29 @@ The preflight reads your existing Apple Developer sign-in and the `ASC_KEY_ID`, 
 
 x86sim's local `TEST` identity is fine for local validation, but Apple rejects it for TestFlight distribution.
 
+## Debug symbols (dSYM)
+
+By default, `simbox-flutter-build-ipa` archives the build's `.dSYM` bundles beside the IPA as `<App>-<version>-dSYMs.zip`, together with a `manifest.json` recording the bundle ID, version/build, per-binary UUIDs and architectures, and the source IPA's SHA-256. Keep the archive with the IPA it was built from — its UUIDs are how a crash from that exact build is matched later.
+
+```bash
+simbox-flutter-build-ipa ~/work/my_app --output ~/dist/
+simbox-flutter-build-ipa ~/work/my_app --no-dsyms
+simbox-flutter-build-ipa ~/work/my_app --dsyms-output ~/dist/symbols/
+```
+
+Use `--no-dsyms` to skip packaging, or `--dsyms-output PATH` to choose where the archive is written and what it is named.
+
+## Symbolicate a crash
+
+Point `simbox-flutter-symbolicate` at a packaged dSYM archive (or an unpacked dSYMs directory) and a crash log:
+
+```bash
+simbox-flutter-symbolicate --dsyms ~/dist/Runner-1.0.0+1-dSYMs.zip --crash ~/crash.ips
+simbox-flutter-symbolicate --dsyms ~/work/my_app/build/ios-linux/dSYMs --crash ~/crash.log --output symbolicated.log
+```
+
+Backends are tried in order: `simbox dev device symbolicate`, then llvm-symbolizer, then atos. Binary-image UUIDs in the crash that do not match any packaged dSYM are reported, and the command exits nonzero; the original crash log is never modified (use `--output` to choose where the symbolicated log goes).
+
 ## What you get
 
 | | |
@@ -341,6 +366,7 @@ simbox-flutter-adapter/
 │   ├── command-common.sh      # shared helpers for the bin/ commands
 │   ├── flavor.sh              # discover and validate Xcode schemes
 │   ├── signing.sh             # signing preflight and ExportOptions parsing
+│   ├── dsyms.sh               # package .dSYM bundles beside the IPA, with manifest.json
 │   ├── refresh-registry.sh    # sync Flutter's custom_devices.json with detected devices
 │   ├── ping.sh                # device readiness hook
 │   ├── post_build.sh          # iOS simulator build hook
@@ -355,6 +381,7 @@ simbox-flutter-adapter/
 │   ├── simbox-flutter-install-ipa     # install an existing .ipa (optional --launch)
 │   ├── simbox-flutter-logs            # follow live app/device logs
 │   ├── simbox-flutter-test            # run integration tests on a simulator
+│   ├── simbox-flutter-symbolicate     # symbolicate iOS crash logs against packaged dSYMs
 │   └── simbox-flutter-doctor          # setup and device checks
 ├── install.sh                 # global installer
 ├── uninstall.sh               # removes installed adapter files/entries
@@ -363,6 +390,8 @@ simbox-flutter-adapter/
 ```
 
 There is intentionally no adapter `pubspec.yaml` or `pubspec.lock`: this is a host-level adapter, not a pub.dev package.
+
+See [CHANGELOG.md](CHANGELOG.md) for notable changes by version.
 
 ## Troubleshooting
 
@@ -375,6 +404,8 @@ There is intentionally no adapter `pubspec.yaml` or `pubspec.lock`: this is a ho
 | Multiple devices exist | Select one with `--device <name>`; the adapter does not guess. |
 | No scheme for `--flavor ...` | Add an Xcode scheme named after the flavor (for example, `Dev`) in `ios/Runner.xcodeproj/xcshareddata/xcschemes/` plus matching build configurations (`Debug-Dev`, `Release-Dev`); an invalid flavor name fails early and lists the available schemes. |
 | Signing preflight fails | Run `simbox-flutter-doctor --signing`; sign in with `x86sim account login` or set the `ASC_*` environment variables. |
+| Crash frames stay as hex addresses | The dSYM UUID must match the crash build: check `manifest.json` in the dSYM archive and `simbox-flutter-doctor` for a symbolication backend. |
+| No dSYM archive was created | Normal/ship IPA builds collect `build/ios-linux/dSYMs`; make sure `--no-dsyms` was not passed and the build actually produced dSYMs. |
 | `simbox-flutter-debug: command not found` | Add `~/.local/bin` to `PATH`. |
 | Flutter or x86sim not found | Run `simbox-flutter-doctor` and set `FLUTTER`, `X86SIM_APPIMAGE`, or `SIMBOX` if needed. |
 

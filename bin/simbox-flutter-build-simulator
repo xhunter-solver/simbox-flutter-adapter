@@ -215,8 +215,6 @@ if declare -F simbox_flutter_die >/dev/null 2>&1; then
 fi
 
 command -v python3 >/dev/null 2>&1 || die 'python3 is required to inspect the built bundle.'
-[ -x "$SIMBOX" ] || command -v "$SIMBOX" >/dev/null 2>&1 \
-  || die "simbox executable not found: $SIMBOX (set SIMBOX to override; run ./install.sh)"
 
 PROJECT_DIR="${PROJECT_DIR:-$PWD}"
 [ -d "$PROJECT_DIR" ] || die "Project directory not found: $PROJECT_DIR"
@@ -237,6 +235,9 @@ if [ "$FLAVOR_SET" -eq 1 ]; then
     exit 1
   fi
 fi
+
+[ -x "$SIMBOX" ] || command -v "$SIMBOX" >/dev/null 2>&1 \
+  || die "simbox executable not found: $SIMBOX (set SIMBOX to override; run ./install.sh)"
 
 printf '[simbox-flutter-build-simulator] Project: %s\n' "$PROJECT_DIR"
 if [ "$FLAVOR_SET" -eq 1 ]; then

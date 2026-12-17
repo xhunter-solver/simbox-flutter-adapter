@@ -144,7 +144,7 @@ else
   warn 'simbox-flutter-build-ipa not installed; run ./install.sh'
 fi
 
-for new_cmd in device build-simulator install-ipa logs test; do
+for new_cmd in device build-simulator install-ipa logs test symbolicate; do
   if [ -x "$HOME/.local/bin/simbox-flutter-$new_cmd" ] || [ -x "$(dirname "$0")/simbox-flutter-$new_cmd" ]; then
     pass "Installed command: simbox-flutter-$new_cmd"
   else
@@ -152,7 +152,7 @@ for new_cmd in device build-simulator install-ipa logs test; do
   fi
 done
 
-for hook in common.sh ping.sh post_build.sh install.sh uninstall.sh run_debug.sh flavor.sh signing.sh; do
+for hook in common.sh ping.sh post_build.sh install.sh uninstall.sh run_debug.sh flavor.sh signing.sh dsyms.sh; do
   if [ -x "$ADAPTER_DIR/$hook" ]; then
     pass "Adapter hook: $hook"
   elif [ -f "$ADAPTER_DIR/$hook" ]; then
@@ -267,6 +267,34 @@ PY
       fi
     done <<< "$REGISTRY_IDS_SORTED"
     warn "Flutter registry does not match detected devices (missing: ${MISSING_FROM_REGISTRY:-none}; stale: ${STALE_IN_REGISTRY:-none}); run 'simbox-flutter-device refresh'"
+  fi
+fi
+
+printf '\nCrash symbolication tools:\n'
+if [ -x "$SIMBOX" ] && timeout 15 "$SIMBOX" dev device symbolicate --help >/dev/null 2>&1; then
+  pass 'Crash symbolication backend: simbox (simbox dev device symbolicate)'
+else
+  LLVM_SYMBOLIZER_FOUND=""
+  if command -v llvm-symbolizer >/dev/null 2>&1; then
+    LLVM_SYMBOLIZER_FOUND="$(command -v llvm-symbolizer)"
+  elif [ -n "${LLVM_SYMBOLIZER:-}" ] && [ -x "$LLVM_SYMBOLIZER" ]; then
+    LLVM_SYMBOLIZER_FOUND="$LLVM_SYMBOLIZER"
+  else
+    for llvm_candidate in "$HOME"/.local/share/x86sim-dev/toolchains/*/usr/bin/llvm-symbolizer; do
+      if [ -x "$llvm_candidate" ]; then
+        LLVM_SYMBOLIZER_FOUND="$llvm_candidate"
+        break
+      fi
+    done
+  fi
+  if [ -n "$LLVM_SYMBOLIZER_FOUND" ]; then
+    pass "Crash symbolication backend: llvm-symbolizer ($LLVM_SYMBOLIZER_FOUND)"
+  elif command -v atos >/dev/null 2>&1; then
+    pass 'Crash symbolication backend: atos'
+  elif command -v ipsw >/dev/null 2>&1; then
+    pass 'Crash symbolication backend: ipsw (fallback; needs matching symbols)'
+  else
+    warn "No crash symbolication backend found (tried simbox, llvm-symbolizer, atos, ipsw); install LLVM tools or run 'x86sim dev setup'"
   fi
 fi
 

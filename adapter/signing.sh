@@ -115,6 +115,7 @@ simbox_flutter_signing_preflight() {
   local team=''
   local token_expiry=''
   local expiry_state='unknown'
+  local expiry_result=''
   local mode='none'
   local missing_vars=''
   local options_to_check=''
@@ -172,24 +173,25 @@ simbox_flutter_signing_preflight() {
   if [ "$auth_ok" -eq 1 ]; then
     if [ -n "$token_expiry" ]; then
       if command -v python3 >/dev/null 2>&1; then
-        expiry_state="$(
+        expiry_result="$(
           python3 - "$token_expiry" <<'PY'
 from datetime import datetime, timedelta
 import re
 import sys
 
-value = sys.argv[1].strip()
+value = re.sub(r"\s+", " ", sys.argv[1].strip())
 match = re.fullmatch(
-    r"(\d{1,2})/(\d{1,2})/(\d{4}),\s*(\d{1,2}):(\d{2})\s*([AP]M)?",
+    r"(\d{1,2})/(\d{1,2})/(\d{4})(?:\s*,\s*(\d{1,2}):(\d{2})\s*([AP]M)?)?",
     value,
     re.IGNORECASE,
 )
 if not match:
-    print("unknown")
+    print(f"{value}\tunknown")
     raise SystemExit(0)
 
 day, month, year, hour, minute, meridiem = match.groups()
-hour = int(hour)
+hour = int(hour) if hour is not None else 0
+minute = int(minute) if minute is not None else 0
 if meridiem:
     meridiem = meridiem.upper()
     if meridiem == "PM" and hour < 12:
@@ -198,20 +200,30 @@ if meridiem:
         hour = 0
 
 try:
-    expiry = datetime(int(year), int(month), int(day), hour, int(minute))
+    expiry = datetime(int(year), int(month), int(day), hour, minute)
 except ValueError:
-    print("unknown")
+    print(f"{value}\tunknown")
     raise SystemExit(0)
 
 now = datetime.now()
 if expiry < now:
-    print("past")
+    state = "past"
 elif expiry <= now + timedelta(days=30):
-    print("soon")
+    state = "soon"
 else:
-    print("ok")
+    state = "ok"
+print(f"{value}\t{state}")
 PY
-        )" || expiry_state='unknown'
+        )" || expiry_result=''
+        case "$expiry_result" in
+          *$'\t'*)
+            token_expiry="${expiry_result%%$'\t'*}"
+            expiry_state="${expiry_result#*$'\t'}"
+            ;;
+          *)
+            expiry_state='unknown'
+            ;;
+        esac
       fi
 
       case "$expiry_state" in

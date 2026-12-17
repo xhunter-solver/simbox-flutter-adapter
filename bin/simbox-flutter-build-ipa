@@ -35,6 +35,8 @@ Options:
   --ship               Sign and validate with `simbox dev flutter ship`
   --upload             With --ship, upload the signed IPA to TestFlight
   --define KEY=VALUE   Dart define for a normal build (repeatable)
+  --no-dsyms           Skip packaging .dSYM bundles after a successful build
+  --dsyms-output PATH  Where to write the dSYMs zip (file or directory; default: beside the IPA)
   --timeout SECONDS    Build timeout (default: 1800)
   --help               Show this help
 
@@ -47,6 +49,7 @@ Examples:
   simbox-flutter-build-ipa ~/work/my_flutter_app --output ~/dist/
   simbox-flutter-build-ipa ~/work/my_flutter_app --define ENV=prod
   simbox-flutter-build-ipa ~/work/my_flutter_app --flavor dev
+  simbox-flutter-build-ipa ~/work/my_flutter_app --dsyms-output ~/dist/dSYMs/
   simbox-flutter-build-ipa --validate-signing ~/work/my_flutter_app
   simbox-flutter-build-ipa --ship ~/work/my_flutter_app
 EOF
@@ -82,6 +85,9 @@ EXPORT_OPTIONS_SET=0
 TEAM_ID=''
 TEAM_SET=0
 VALIDATE_SIGNING=0
+NO_DSYMS=0
+DSYMS_OUTPUT_PATH=''
+DSYMS_OUTPUT_SET=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -147,6 +153,21 @@ while [ "$#" -gt 0 ]; do
       ;;
     --define=*)
       DEFINE_ARGS+=(--define "${1#--define=}")
+      shift
+      ;;
+    --no-dsyms)
+      NO_DSYMS=1
+      shift
+      ;;
+    --dsyms-output)
+      [ "$#" -ge 2 ] || die '--dsyms-output requires a path'
+      DSYMS_OUTPUT_PATH="$2"
+      DSYMS_OUTPUT_SET=1
+      shift 2
+      ;;
+    --dsyms-output=*)
+      DSYMS_OUTPUT_PATH="${1#--dsyms-output=}"
+      DSYMS_OUTPUT_SET=1
       shift
       ;;
     --timeout)
@@ -243,7 +264,30 @@ if declare -F simbox_flutter_signing_preflight >/dev/null 2>&1; then
   SIGNING_AVAILABLE=1
 fi
 
+# dSYM packaging helpers are optional for a normal build. A missing library
+# must never fail an otherwise successful build; packaging warns and
+# continues when it is unavailable (see the end of this script).
+INSTALLED_DSYMS_FILE="$INSTALLED_ADAPTER_DIR/dsyms.sh"
+REPO_DSYMS_FILE="$(dirname "$0")/../adapter/dsyms.sh"
+if [ -f "$INSTALLED_DSYMS_FILE" ]; then
+  # shellcheck source=/dev/null
+  . "$INSTALLED_DSYMS_FILE"
+elif [ -f "$REPO_DSYMS_FILE" ]; then
+  # shellcheck source=/dev/null
+  . "$REPO_DSYMS_FILE"
+fi
+DSYMS_AVAILABLE=0
+if declare -F simbox_flutter_package_dsyms >/dev/null 2>&1; then
+  DSYMS_AVAILABLE=1
+fi
+
 ORIGINAL_DIR="$PWD"
+if [ "$DSYMS_OUTPUT_SET" -eq 1 ] && [ -n "$DSYMS_OUTPUT_PATH" ]; then
+  case "$DSYMS_OUTPUT_PATH" in
+    /*) ;;
+    *) DSYMS_OUTPUT_PATH="$ORIGINAL_DIR/$DSYMS_OUTPUT_PATH" ;;
+  esac
+fi
 if [ "$EXPORT_OPTIONS_SET" -eq 1 ]; then
   [ -n "$EXPORT_OPTIONS_PATH" ] || die '--export-options requires a path'
   case "$EXPORT_OPTIONS_PATH" in
@@ -406,4 +450,46 @@ printf '[simbox-flutter-build-ipa] IPA ready: %s\n' "$FINAL_PATH"
 printf '[simbox-flutter-build-ipa] Size: %s bytes\n' "$(stat -c%s "$FINAL_PATH")"
 if command -v sha256sum >/dev/null 2>&1; then
   printf '[simbox-flutter-build-ipa] SHA256: %s\n' "$(sha256sum "$FINAL_PATH" | awk '{print $1}')"
+fi
+
+# Package dSYMs next to the finished IPA. This is best-effort: the IPA
+# itself has already been verified, so any failure here only warns.
+if [ "$NO_DSYMS" -ne 1 ]; then
+  if [ "$DSYMS_AVAILABLE" -ne 1 ]; then
+    printf '[simbox-flutter-build-ipa] WARNING: dSYM packaging unavailable; run ./install.sh\n' >&2
+  else
+    DSYMS_ZIP_PATH=''
+    DSYMS_RC=0
+    DSYMS_ERR_FILE="$(mktemp 2>/dev/null || true)"
+    DSYMS_ERR_TEMP=0
+    if [ -n "$DSYMS_ERR_FILE" ]; then
+      DSYMS_ERR_TEMP=1
+    else
+      DSYMS_ERR_FILE='/dev/stderr'
+    fi
+    if [ "$DSYMS_OUTPUT_SET" -eq 1 ] && [ -n "$DSYMS_OUTPUT_PATH" ]; then
+      DSYMS_ZIP_PATH="$(simbox_flutter_package_dsyms "$FINAL_PATH" "$PROJECT_DIR/build/ios-linux/dSYMs" "$DSYMS_OUTPUT_PATH" 2>"$DSYMS_ERR_FILE")" || DSYMS_RC=$?
+    else
+      DSYMS_ZIP_PATH="$(simbox_flutter_package_dsyms "$FINAL_PATH" "$PROJECT_DIR/build/ios-linux/dSYMs" 2>"$DSYMS_ERR_FILE")" || DSYMS_RC=$?
+    fi
+    if [ "$DSYMS_RC" -eq 0 ] && [ -n "$DSYMS_ZIP_PATH" ]; then
+      printf '[simbox-flutter-build-ipa] dSYMs: %s\n' "$DSYMS_ZIP_PATH"
+    else
+      DSYMS_REASON=''
+      if [ "$DSYMS_ERR_TEMP" -eq 1 ] && [ -f "$DSYMS_ERR_FILE" ]; then
+        DSYMS_REASON="$(tr '\n' ' ' < "$DSYMS_ERR_FILE")"
+        while [ "$DSYMS_REASON" != "${DSYMS_REASON% }" ]; do
+          DSYMS_REASON="${DSYMS_REASON% }"
+        done
+      fi
+      if [ -n "$DSYMS_REASON" ]; then
+        printf '[simbox-flutter-build-ipa] WARNING: dSYM packaging failed: %s\n' "$DSYMS_REASON" >&2
+      else
+        printf '[simbox-flutter-build-ipa] WARNING: dSYM packaging failed (exit %s)\n' "$DSYMS_RC" >&2
+      fi
+    fi
+    if [ "$DSYMS_ERR_TEMP" -eq 1 ]; then
+      rm -f "$DSYMS_ERR_FILE"
+    fi
+  fi
 fi

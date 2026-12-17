@@ -1,0 +1,1084 @@
+#!/usr/bin/env bash
+# simbox-flutter-symbolicate: symbolicate an iOS crash log using dSYMs.
+#
+# Self-contained: Mach-O parsing and llvm-symbolizer processing are embedded
+# Python (no dependency on adapter/dsyms.sh). Backends, in order:
+#   1. simbox dev device symbolicate (preferred for .ips reports)
+#   2. llvm-symbolizer (general; also the fallback)
+#   3. atos (only when llvm-symbolizer is unavailable)
+# Informational/diagnostic messages go to stderr only, so stdout stays clean.
+set -uo pipefail
+
+PROG='simbox-flutter-symbolicate'
+
+usage() {
+  cat <<'EOF'
+Usage: simbox-flutter-symbolicate --dsyms DIR_OR_ZIP [--dsyms DIR_OR_ZIP ...] --crash LOG [--output PATH] [--timeout SECONDS] [--help]
+
+Symbolicate an iOS crash log (text or .ips report) against one or more
+dSYM bundles, dSYM archives, or directories of Mach-O DWARF binaries.
+
+Options:
+  --dsyms PATH       Directory containing *.dSYM bundles, a single .dSYM
+                     bundle, a directory of plain Mach-O files, or a .zip
+                     archive containing .dSYM bundles. Repeatable; at
+                     least one is required. Zip archives are extracted to
+                     a temporary directory that is removed on exit.
+  --crash PATH       Crash log to symbolicate (required). Never modified.
+  --output PATH      Write the symbolicated text to PATH (parent
+                     directories are created). Default: stdout.
+  --timeout SECONDS  Timeout for the simbox backend invocation
+                     (default: 120; positive integer).
+  -h, --help         Show this help and exit 0.
+
+Each option also accepts the --option=PATH form.
+
+Backends (tried in order):
+  1. simbox dev device symbolicate (for .ips-like reports, when its
+     --help probe succeeds; SIMBOX env overrides the simbox path)
+  2. llvm-symbolizer ($LLVM_SYMBOLIZER, then PATH, then
+     llvm-symbolizer-19..14, then the x86sim-dev toolchain glob)
+  3. atos (only when llvm-symbolizer is not found)
+
+Exit status: 0 only when a backend produced output, at least one address
+was symbolicated, and every Binary Images entry matched a dSYM. Unmatched
+images and zero resolutions still write (partial) output but exit 1.
+When no backend is available nothing is written and the exit is 1.
+
+Examples:
+  simbox-flutter-symbolicate --dsyms build/ios/*.dSYM.zip \
+      --crash Runner-2026-01-01.ips --output symbolicated.ips
+  simbox-flutter-symbolicate --dsyms Runner.app.dSYM --crash crash.txt
+EOF
+}
+
+# --help must exit 0 before any file/backend checks (and must work even
+# when simbox/llvm-symbolizer are missing).
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    --help|-h) usage; exit 0 ;;
+  esac
+done
+
+die_usage() {
+  printf '%s: ERROR: %s\n' "$PROG" "$1" >&2
+  usage >&2
+  exit 2
+}
+
+DSYMS_RAW=()
+CRASH_RAW=''
+OUTPUT_RAW=''
+TIMEOUT=120
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dsyms)
+      [ "$#" -ge 2 ] || die_usage '--dsyms requires a path'
+      DSYMS_RAW+=("$2")
+      shift 2
+      ;;
+    --dsyms=*)
+      [ -n "${1#--dsyms=}" ] || die_usage '--dsyms requires a path'
+      DSYMS_RAW+=("${1#--dsyms=}")
+      shift
+      ;;
+    --crash)
+      [ "$#" -ge 2 ] || die_usage '--crash requires a path'
+      CRASH_RAW="$2"
+      shift 2
+      ;;
+    --crash=*)
+      [ -n "${1#--crash=}" ] || die_usage '--crash requires a path'
+      CRASH_RAW="${1#--crash=}"
+      shift
+      ;;
+    --output)
+      [ "$#" -ge 2 ] || die_usage '--output requires a path'
+      OUTPUT_RAW="$2"
+      shift 2
+      ;;
+    --output=*)
+      [ -n "${1#--output=}" ] || die_usage '--output requires a path'
+      OUTPUT_RAW="${1#--output=}"
+      shift
+      ;;
+    --timeout)
+      [ "$#" -ge 2 ] || die_usage '--timeout requires seconds'
+      TIMEOUT="$2"
+      shift 2
+      ;;
+    --timeout=*)
+      TIMEOUT="${1#--timeout=}"
+      shift
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      [ "$#" -eq 0 ] || die_usage "Unexpected argument: $1"
+      break
+      ;;
+    -*)
+      die_usage "Unknown option: $1"
+      ;;
+    *)
+      die_usage "Unexpected argument: $1"
+      ;;
+  esac
+done
+
+case "$TIMEOUT" in
+  ''|*[!0-9]*) die_usage "--timeout must be a positive integer: $TIMEOUT" ;;
+esac
+[ "$TIMEOUT" -gt 0 ] || die_usage "--timeout must be a positive integer: $TIMEOUT"
+
+[ "${#DSYMS_RAW[@]}" -ge 1 ] || die_usage 'at least one --dsyms is required'
+[ -n "$CRASH_RAW" ] || die_usage '--crash is required'
+
+# Resolve relative paths from the caller's cwd. This script never cds, so
+# --output/--crash relative paths stay anchored to the caller's cwd; all
+# internal work uses absolute paths.
+abs_path() {
+  case "$1" in
+    /*) printf '%s' "$1" ;;
+    *) printf '%s/%s' "$PWD" "$1" ;;
+  esac
+}
+
+CRASH_ABS="$(abs_path "$CRASH_RAW")"
+OUTPUT_ABS=''
+if [ -n "$OUTPUT_RAW" ]; then
+  OUTPUT_ABS="$(abs_path "$OUTPUT_RAW")"
+fi
+
+if [ ! -f "$CRASH_ABS" ]; then
+  printf '%s: ERROR: crash log not found (not a regular file): %s\n' "$PROG" "$CRASH_RAW" >&2
+  exit 1
+fi
+if [ ! -r "$CRASH_ABS" ]; then
+  printf '%s: ERROR: crash log is not readable: %s\n' "$PROG" "$CRASH_RAW" >&2
+  exit 1
+fi
+
+# Never modify the crash input.
+if [ -n "$OUTPUT_ABS" ]; then
+  if [ -d "$OUTPUT_ABS" ]; then
+    printf '%s: ERROR: --output is a directory: %s\n' "$PROG" "$OUTPUT_RAW" >&2
+    exit 1
+  fi
+  if [ "$OUTPUT_ABS" = "$CRASH_ABS" ] || { [ -e "$OUTPUT_ABS" ] && [ "$OUTPUT_ABS" -ef "$CRASH_ABS" ]; }; then
+    printf '%s: ERROR: --output must differ from --crash (the crash input is never modified): %s\n' "$PROG" "$OUTPUT_RAW" >&2
+    exit 1
+  fi
+fi
+
+DSYMS_ABS=()
+for raw in "${DSYMS_RAW[@]}"; do
+  a="$(abs_path "$raw")"
+  if [ ! -e "$a" ]; then
+    printf '%s: ERROR: dSYM input not found: %s\n' "$PROG" "$raw" >&2
+    exit 1
+  fi
+  DSYMS_ABS+=("$a")
+done
+
+command -v python3 >/dev/null 2>&1 || {
+  printf '%s: ERROR: python3 is required but was not found on PATH\n' "$PROG" >&2
+  exit 1
+}
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/simbox-flutter-symbolicate.XXXXXX")" || {
+  printf '%s: ERROR: could not create a temporary directory\n' "$PROG" >&2
+  exit 1
+}
+trap 'rm -rf "$WORK_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+run_timeout() {
+  local t="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$t" "$@"
+  else
+    "$@"
+  fi
+}
+
+write_output() {
+  # $1 = file containing symbolicated text
+  if [ -n "$OUTPUT_ABS" ]; then
+    local parent
+    parent="$(dirname "$OUTPUT_ABS")"
+    mkdir -p "$parent" || return 1
+    cp "$1" "$OUTPUT_ABS"
+  else
+    cat "$1"
+  fi
+}
+
+is_zip_file() {
+  python3 -c 'import sys, zipfile; sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "$1" 2>/dev/null
+}
+
+# Expand zip inputs into search roots; directories and plain files are
+# used as-is.
+SEARCH_ROOTS=()
+ZIP_INDEX=0
+for input in "${DSYMS_ABS[@]}"; do
+  if [ -d "$input" ]; then
+    SEARCH_ROOTS+=("$input")
+    continue
+  fi
+  # Regular file: zip by extension or by zipfile magic?
+  lower="$(printf '%s' "$input" | tr '[:upper:]' '[:lower:]')"
+  IS_ZIP=0
+  case "$lower" in
+    *.zip) IS_ZIP=1 ;;
+  esac
+  if [ "$IS_ZIP" -eq 0 ] && is_zip_file "$input"; then
+    IS_ZIP=1
+  fi
+  if [ "$IS_ZIP" -eq 1 ]; then
+    ZIP_INDEX=$((ZIP_INDEX + 1))
+    DEST="$WORK_DIR/zip$ZIP_INDEX"
+    mkdir -p "$DEST" || {
+      printf '%s: ERROR: could not create extraction directory for %s\n' "$PROG" "$input" >&2
+      exit 1
+    }
+    if ! python3 - "$input" "$DEST" <<'ZIPPY'
+import os, sys, zipfile
+src, dest = sys.argv[1], os.path.abspath(sys.argv[2])
+try:
+    zf = zipfile.ZipFile(src)
+except Exception as exc:
+    print(f"simbox-flutter-symbolicate: ERROR: could not open zip archive {src}: {exc}", file=sys.stderr)
+    sys.exit(1)
+for member in zf.infolist():
+    target = os.path.abspath(os.path.join(dest, member.filename))
+    if target != dest and not target.startswith(dest + os.sep):
+        print(f"simbox-flutter-symbolicate: ERROR: unsafe zip entry {member.filename!r} in {src}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        zf.extract(member, dest)
+    except Exception as exc:
+        print(f"simbox-flutter-symbolicate: ERROR: failed to extract {member.filename!r} from {src}: {exc}", file=sys.stderr)
+        sys.exit(1)
+ZIPPY
+    then
+      printf '%s: ERROR: failed to extract zip archive: %s\n' "$PROG" "$input" >&2
+      exit 1
+    fi
+    SEARCH_ROOTS+=("$DEST")
+  else
+    # A single non-zip file (e.g. a plain Mach-O) used directly.
+    SEARCH_ROOTS+=("$input")
+  fi
+done
+
+# ---------------------------------------------------------------------------
+# Mach-O index: discover DWARF candidates and parse thin/fat headers.
+# Writes a JSON list of {path, name, uuids, uuid_norms, archs,
+# text_vmaddr} to $INDEX_JSON. Warnings go to stderr.
+# ---------------------------------------------------------------------------
+INDEX_JSON="$WORK_DIR/index.json"
+INDEX_RC=0
+python3 - "$INDEX_JSON" "${SEARCH_ROOTS[@]}" <<'INDEXPY' || INDEX_RC=$?
+import json, os, struct, sys
+
+PROG = "simbox-flutter-symbolicate"
+
+def eprint(msg):
+    print(f"{PROG}: {msg}", file=sys.stderr)
+
+# Thin magics (as stored bytes) -> (struct endian, is64)
+THIN = {
+    b"\xfe\xed\xfa\xce": (">", False),  # MH_MAGIC
+    b"\xce\xfa\xed\xfe": ("<", False),  # MH_CIGAM
+    b"\xfe\xed\xfa\xcf": (">", True),   # MH_MAGIC_64
+    b"\xcf\xfa\xed\xfe": ("<", True),   # MH_CIGAM_64
+}
+FAT = {
+    b"\xca\xfe\xba\xbe": (">", False),  # FAT_MAGIC
+    b"\xbe\xba\xfe\xca": ("<", False),  # FAT_CIGAM
+    b"\xca\xfe\xba\xbf": (">", True),   # FAT_MAGIC_64
+    b"\xbf\xba\xfe\xca": ("<", True),   # FAT_CIGAM_64
+}
+
+LC_SEGMENT = 0x1
+LC_UUID = 0x1B
+LC_SEGMENT_64 = 0x19
+
+def arch_name(cputype, subtype):
+    if cputype == 0x0100000C:  # CPU_TYPE_ARM64
+        return "arm64e" if subtype == 2 else "arm64"
+    if cputype == 0x01000007:
+        return "x86_64"
+    if cputype == 12:
+        return "arm"
+    if cputype == 7:
+        return "x86"
+    return f"cpu{cputype:#x}_{subtype:#x}"
+
+def fmt_uuid(raw):
+    h = raw.hex().upper()
+    return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+def parse_thin(data, off):
+    """Parse one thin slice at offset; raises ValueError if unparsable."""
+    if off + 4 > len(data):
+        raise ValueError("truncated Mach-O header")
+    magic = data[off:off + 4]
+    if magic not in THIN:
+        raise ValueError("bad Mach-O magic")
+    endian, is64 = THIN[magic]
+    hdr_size = 32 if is64 else 28
+    if off + hdr_size > len(data):
+        raise ValueError("truncated Mach-O header")
+    count = 8 if is64 else 7
+    fields = struct.unpack_from(endian + "I" * count, data, off)
+    cputype, subtype = fields[0], fields[1]
+    ncmds = fields[4]
+    uuids = []
+    text_vmaddr = None
+    pos = off + hdr_size
+    for _ in range(ncmds):
+        if pos + 8 > len(data):
+            raise ValueError("truncated load command")
+        cmd, cmdsize = struct.unpack_from(endian + "II", data, pos)
+        if cmdsize < 8 or pos + cmdsize > len(data):
+            raise ValueError("invalid load command size")
+        if cmd == LC_UUID and cmdsize >= 24:
+            uuids.append(fmt_uuid(data[pos + 8:pos + 24]))
+        elif cmd in (LC_SEGMENT, LC_SEGMENT_64) and cmdsize >= 24:
+            segname = data[pos + 8:pos + 24].split(b"\x00")[0].decode("utf-8", "replace")
+            if segname == "__TEXT" and text_vmaddr is None:
+                if cmd == LC_SEGMENT_64:
+                    text_vmaddr = struct.unpack_from(endian + "Q", data, pos + 24)[0]
+                else:
+                    text_vmaddr = struct.unpack_from(endian + "I", data, pos + 24)[0]
+        pos += cmdsize
+    return {
+        "arch": arch_name(cputype, subtype),
+        "uuids": uuids,
+        "text_vmaddr": text_vmaddr,
+    }
+
+def parse_macho(path):
+    """Return index entry for path; raises ValueError/OSError if unparsable."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if len(data) < 4:
+        raise ValueError("file too small")
+    magic = data[:4]
+    slices = []
+    if magic in THIN:
+        slices.append(parse_thin(data, 0))
+    elif magic in FAT:
+        endian, is64 = FAT[magic]
+        if len(data) < 8:
+            raise ValueError("truncated fat header")
+        nfat = struct.unpack_from(endian + "I", data, 4)[0]
+        arch_size = 32 if is64 else 20
+        if len(data) < 8 + nfat * arch_size:
+            raise ValueError("truncated fat arch table")
+        for i in range(nfat):
+            base = 8 + i * arch_size
+            if is64:
+                offset, _size = struct.unpack_from(endian + "QQ", data, base + 8)
+            else:
+                offset, _size = struct.unpack_from(endian + "II", data, base + 8)
+            slices.append(parse_thin(data, offset))
+    else:
+        raise ValueError("not a Mach-O file (bad magic)")
+    if not slices:
+        raise ValueError("no Mach-O slices")
+    # __TEXT vmaddr: first arm64/arm64e slice if present, else first slice.
+    chosen = slices[0]
+    for sl in slices:
+        if sl["arch"] in ("arm64", "arm64e"):
+            chosen = sl
+            break
+    dashed = []
+    for sl in slices:
+        for u in sl["uuids"]:
+            if u not in dashed:
+                dashed.append(u)
+    return {
+        "path": path,
+        "name": os.path.basename(path),
+        "uuids": dashed,
+        "uuid_norms": [u.replace("-", "").lower() for u in dashed],
+        "archs": [sl["arch"] for sl in slices],
+        "text_vmaddr": chosen["text_vmaddr"],
+    }
+
+def magic_of(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(4)
+    except Exception:
+        return b""
+
+def is_macho(path):
+    m = magic_of(path)
+    return m in THIN or m in FAT
+
+# --- candidate discovery -------------------------------------------------
+# kind ranks: dwarf (files under Contents/Resources/DWARF/) strictest,
+# direct (a --dsyms file) next, plain (maxdepth 2 in a --dsyms dir) last.
+RANK = {"plain": 1, "direct": 2, "dwarf": 3}
+candidates = {}  # realpath -> (rank, path, kind)
+
+def add_candidate(path, kind):
+    rp = os.path.realpath(path)
+    rank = RANK[kind]
+    if rp in candidates and candidates[rp][0] >= rank:
+        return
+    candidates[rp] = (rank, path, kind)
+
+def collect_dwarf(bundle):
+    dwarf_dir = os.path.join(bundle, "Contents", "Resources", "DWARF")
+    if not os.path.isdir(dwarf_dir):
+        return
+    for dirpath, _dirs, files in os.walk(dwarf_dir):
+        for name in files:
+            add_candidate(os.path.join(dirpath, name), "dwarf")
+
+def collect_root(root):
+    if os.path.isfile(root):
+        add_candidate(root, "direct")
+        return
+    if not os.path.isdir(root):
+        return
+    if os.path.basename(root).endswith((".dSYM", ".dsym")):
+        collect_dwarf(root)
+    for dirpath, dirs, files in os.walk(root):
+        # Record and prune .dSYM bundles; prune __MACOSX metadata too.
+        for d in list(dirs):
+            if d == "__MACOSX":
+                dirs.remove(d)
+            elif d.endswith((".dSYM", ".dsym")):
+                collect_dwarf(os.path.join(dirpath, d))
+                dirs.remove(d)
+        rel = os.path.relpath(dirpath, root)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        # Plain Mach-O files directly in the root (depth 1) or one level
+        # down (depth 2) are candidates; deeper files are not.
+        if depth <= 1:
+            for name in files:
+                add_candidate(os.path.join(dirpath, name), "plain")
+
+out_path = sys.argv[1]
+for root in sys.argv[2:]:
+    collect_root(root)
+
+entries = []
+for _rp, (_rank, path, kind) in sorted(candidates.items(), key=lambda kv: kv[1][1]):
+    try:
+        entry = parse_macho(path)
+    except Exception as exc:
+        # Plain directory scan: silently ignore files that are not Mach-O
+        # at all (text, plists, ...); warn for Mach-O-looking failures and
+        # for expected binaries (DWARF members, direct file inputs).
+        if kind == "plain" and not is_macho(path):
+            continue
+        eprint(f"warning: skipping unparsable Mach-O candidate {path}: {exc}")
+        continue
+    entries.append(entry)
+
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(entries, fh, indent=1)
+INDEXPY
+if [ "$INDEX_RC" -ne 0 ]; then
+  printf '%s: ERROR: failed to build Mach-O index\n' "$PROG" >&2
+  exit 1
+fi
+
+CANDIDATE_COUNT="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$INDEX_JSON" 2>/dev/null || printf '0')"
+if [ "$CANDIDATE_COUNT" -eq 0 ]; then
+  printf '%s: ERROR: no Mach-O DWARF binaries found in dSYM input(s):\n' "$PROG" >&2
+  for raw in "${DSYMS_RAW[@]}"; do
+    printf '  %s\n' "$raw" >&2
+  done
+  printf 'Expected *.dSYM bundles (with Contents/Resources/DWARF/), plain Mach-O files, or a .zip of dSYMs.\n' >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Backend 1: simbox (preferred for .ips reports)
+# ---------------------------------------------------------------------------
+SIMBOX_BIN=''
+SIMBOX_SRC=''
+if [ -n "${SIMBOX:-}" ]; then
+  SIMBOX_BIN="$SIMBOX"
+  SIMBOX_SRC='$SIMBOX'
+elif [ -x "$HOME/.local/bin/simbox" ]; then
+  SIMBOX_BIN="$HOME/.local/bin/simbox"
+  SIMBOX_SRC='$HOME/.local/bin/simbox'
+elif command -v simbox >/dev/null 2>&1; then
+  SIMBOX_BIN="$(command -v simbox)"
+  SIMBOX_SRC='PATH (command -v simbox)'
+else
+  SIMBOX_BIN=''
+  SIMBOX_SRC='not found (SIMBOX unset, $HOME/.local/bin/simbox missing, simbox not on PATH)'
+fi
+
+SIMBOX_PROBE_OK=0
+SIMBOX_PROBE_DONE=0
+SIMBOX_PROBE_DESC=''
+probe_simbox() {
+  [ "$SIMBOX_PROBE_DONE" -eq 0 ] || return 0
+  SIMBOX_PROBE_DONE=1
+  if [ -z "$SIMBOX_BIN" ]; then
+    SIMBOX_PROBE_DESC="simbox not found ($SIMBOX_SRC)"
+    return 0
+  fi
+  local usable=0
+  case "$SIMBOX_BIN" in
+    */*) [ -x "$SIMBOX_BIN" ] && usable=1 ;;
+    *) command -v "$SIMBOX_BIN" >/dev/null 2>&1 && usable=1 ;;
+  esac
+  if [ "$usable" -eq 0 ]; then
+    SIMBOX_PROBE_DESC="simbox not usable at $SIMBOX_BIN ($SIMBOX_SRC)"
+    return 0
+  fi
+  local probe_timeout="$TIMEOUT"
+  [ "$probe_timeout" -gt 30 ] && probe_timeout=30
+  local rc=0
+  run_timeout "$probe_timeout" "$SIMBOX_BIN" dev device symbolicate --help >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    SIMBOX_PROBE_OK=1
+    SIMBOX_PROBE_DESC="probe succeeded: $SIMBOX_BIN dev device symbolicate --help ($SIMBOX_SRC)"
+  else
+    SIMBOX_PROBE_DESC="probe failed (exit $rc): $SIMBOX_BIN dev device symbolicate --help ($SIMBOX_SRC)"
+  fi
+}
+probe_simbox
+
+looks_like_ips() {
+  grep -a -q 'Binary Images:' "$CRASH_ABS" 2>/dev/null && return 0
+  grep -a -q 'Incident Identifier' "$CRASH_ABS" 2>/dev/null && return 0
+  python3 - "$CRASH_ABS" <<'IPSCHK'
+import sys
+try:
+    with open(sys.argv[1], "rb") as fh:
+        data = fh.read(65536)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if data.lstrip().startswith(b"{") else 1)
+IPSCHK
+}
+IPS_LIKE=0
+if looks_like_ips; then
+  IPS_LIKE=1
+fi
+
+if [ "$IPS_LIKE" -eq 1 ] && [ "$SIMBOX_PROBE_OK" -eq 1 ]; then
+  BINARY_ARGS=()
+  while IFS= read -r dwarf_path; do
+    [ -n "$dwarf_path" ] && BINARY_ARGS+=(--binary "$dwarf_path")
+  done < <(python3 -c 'import json,sys
+for e in json.load(open(sys.argv[1])):
+    print(e["path"])' "$INDEX_JSON" 2>/dev/null)
+  SIMBOX_OUT="$WORK_DIR/simbox.out"
+  SIMBOX_ERR="$WORK_DIR/simbox.err"
+  SIMBOX_RC=0
+  run_timeout "$TIMEOUT" "$SIMBOX_BIN" dev device symbolicate \
+    --timeout "$TIMEOUT" "${BINARY_ARGS[@]}" "$CRASH_ABS" \
+    >"$SIMBOX_OUT" 2>"$SIMBOX_ERR" || SIMBOX_RC=$?
+  if [ "$SIMBOX_RC" -eq 0 ] && [ -s "$SIMBOX_OUT" ]; then
+    if ! write_output "$SIMBOX_OUT"; then
+      printf '%s: ERROR: failed to write output to %s\n' "$PROG" "${OUTPUT_RAW:-stdout}" >&2
+      exit 1
+    fi
+    exit 0
+  fi
+  printf '%s: warning: simbox symbolication failed (exit %s); falling back to llvm-symbolizer\n' "$PROG" "$SIMBOX_RC" >&2
+fi
+
+# ---------------------------------------------------------------------------
+# Backend 2/3 discovery: llvm-symbolizer, then atos
+# ---------------------------------------------------------------------------
+LLVM_BIN=''
+LLVM_DESC=''
+if [ -n "${LLVM_SYMBOLIZER:-}" ]; then
+  # An explicit override is authoritative: if it does not resolve, the
+  # llvm backend is unavailable (no silent fallback to PATH).
+  case "$LLVM_SYMBOLIZER" in
+    */*)
+      if [ -x "$LLVM_SYMBOLIZER" ]; then
+        LLVM_BIN="$LLVM_SYMBOLIZER"
+      fi
+      ;;
+    *)
+      if command -v "$LLVM_SYMBOLIZER" >/dev/null 2>&1; then
+        LLVM_BIN="$(command -v "$LLVM_SYMBOLIZER")"
+      fi
+      ;;
+  esac
+  if [ -n "$LLVM_BIN" ]; then
+    LLVM_DESC="found via \$LLVM_SYMBOLIZER=$LLVM_SYMBOLIZER -> $LLVM_BIN"
+  else
+    LLVM_DESC="\$LLVM_SYMBOLIZER=$LLVM_SYMBOLIZER (set but not executable/found; PATH search skipped)"
+  fi
+else
+  if command -v llvm-symbolizer >/dev/null 2>&1; then
+    LLVM_BIN="$(command -v llvm-symbolizer)"
+    LLVM_DESC="found on PATH -> $LLVM_BIN"
+  else
+    for n in 19 18 17 16 15 14; do
+      if command -v "llvm-symbolizer-$n" >/dev/null 2>&1; then
+        LLVM_BIN="$(command -v "llvm-symbolizer-$n")"
+        LLVM_DESC="found on PATH as llvm-symbolizer-$n -> $LLVM_BIN"
+        break
+      fi
+    done
+    if [ -z "$LLVM_BIN" ]; then
+      for cand in "$HOME"/.local/share/x86sim-dev/toolchains/*/usr/bin/llvm-symbolizer; do
+        if [ -x "$cand" ]; then
+          LLVM_BIN="$cand"
+          LLVM_DESC="found in x86sim-dev toolchain -> $LLVM_BIN"
+          break
+        fi
+      done
+    fi
+    if [ -z "$LLVM_BIN" ]; then
+      LLVM_DESC='not found (searched $LLVM_SYMBOLIZER [unset], llvm-symbolizer on PATH, llvm-symbolizer-19..14 on PATH, $HOME/.local/share/x86sim-dev/toolchains/*/usr/bin/llvm-symbolizer)'
+    fi
+  fi
+fi
+
+ATOS_BIN=''
+ATOS_DESC='not found on PATH'
+if command -v atos >/dev/null 2>&1; then
+  ATOS_BIN="$(command -v atos)"
+  ATOS_DESC="found on PATH -> $ATOS_BIN"
+fi
+
+BACKEND_MODE=''
+BACKEND_BIN=''
+if [ -n "$LLVM_BIN" ]; then
+  BACKEND_MODE='llvm'
+  BACKEND_BIN="$LLVM_BIN"
+elif [ -n "$ATOS_BIN" ]; then
+  BACKEND_MODE='atos'
+  BACKEND_BIN="$ATOS_BIN"
+fi
+
+if [ -z "$BACKEND_MODE" ]; then
+  # No backend: name everything tried; write no output file.
+  printf '%s: ERROR: no symbolication backend available\n' "$PROG" >&2
+  printf '  tried simbox: %s [%s]\n' "${SIMBOX_BIN:-<none>}" "$SIMBOX_PROBE_DESC" >&2
+  printf '  tried llvm-symbolizer: %s\n' "$LLVM_DESC" >&2
+  printf '  tried atos: %s\n' "$ATOS_DESC" >&2
+  printf 'Remediation: install LLVM tools or run %s; simbox provides %s\n' \
+    "'x86sim dev setup'" "'simbox dev device symbolicate'" >&2
+  exit 1
+fi
+
+printf '%s: using %s backend (%s)\n' "$PROG" "$BACKEND_MODE" "$BACKEND_BIN" >&2
+
+# ---------------------------------------------------------------------------
+# Backends 2/3: embedded-Python rewriting (llvm-symbolizer / atos)
+# Writes symbolicated text to $SYMBOLICATED and stats to $META_JSON.
+# Unmatched-image lines are printed by bash (from meta) after writing.
+# ---------------------------------------------------------------------------
+SYMBOLICATED="$WORK_DIR/symbolicated.txt"
+META_JSON="$WORK_DIR/meta.json"
+FALLBACK_RC=0
+python3 - "$CRASH_ABS" "$INDEX_JSON" "$SYMBOLICATED" "$META_JSON" \
+  "$BACKEND_MODE" "$BACKEND_BIN" "$TIMEOUT" <<'FALLPY' || FALLBACK_RC=$?
+import json, os, re, subprocess, sys
+
+PROG = "simbox-flutter-symbolicate"
+crash_path, index_path, out_path, meta_path = sys.argv[1:5]
+mode, backend, timeout_s = sys.argv[5], sys.argv[6], int(sys.argv[7])
+
+def die(msg):
+    print(f"{PROG}: ERROR: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    with open(index_path, encoding="utf-8") as fh:
+        dwarfs = json.load(fh)
+except Exception as exc:
+    die(f"could not read Mach-O index {index_path}: {exc}")
+
+try:
+    with open(crash_path, encoding="utf-8", errors="replace", newline="") as fh:
+        text = fh.read()
+except Exception as exc:
+    die(f"could not read crash log {crash_path}: {exc}")
+
+uuid_map = {}
+name_map = {}
+for e in dwarfs:
+    for n in e.get("uuid_norms", []):
+        uuid_map.setdefault(n, e)
+    name_map.setdefault(e.get("name", ""), e)
+
+ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]{8,16}\b")
+IMG_HEAD_RE = re.compile(r"\s*(0x[0-9a-fA-F]+)\s+-\s+(0x[0-9a-fA-F]+)(?:\s+(.*))?$")
+UUID_RE = re.compile(r"<([^<>]+)>")
+UUID_VALID_RE = re.compile(r"^[0-9a-fA-F][0-9A-Fa-f-]*$")
+
+def parse_image(line):
+    m = IMG_HEAD_RE.match(line)
+    if not m:
+        return None
+    start = int(m.group(1), 16)
+    end = int(m.group(2), 16)
+    rest = m.group(3) or ""
+    uuid_raw = None
+    um = UUID_RE.search(rest)
+    if um:
+        cand = um.group(1).strip()
+        if UUID_VALID_RE.match(cand):
+            uuid_raw = cand
+    name = None
+    for tok in rest.split():
+        if tok.startswith("<"):
+            continue
+        name = tok[1:] if tok.startswith("+") else tok
+        break
+    return {
+        "start": start,
+        "end": end,
+        "name": name,
+        "uuid_raw": uuid_raw,
+        "uuid_norm": uuid_raw.replace("-", "").lower() if uuid_raw else None,
+    }
+
+raw_lines = text.splitlines(True)
+lines = []  # (body, ending)
+for raw in raw_lines:
+    body = raw.rstrip("\r\n")
+    lines.append((body, raw[len(body):]))
+
+has_block = any("Binary Images:" in b for b, _e in lines)
+
+# Mark Binary Images block lines (header + image lines) as excluded.
+block_flags = []
+images = []
+in_block = False
+for body, _ending in lines:
+    if "Binary Images:" in body:
+        in_block = True
+        block_flags.append(True)
+    elif in_block:
+        if body.strip() == "":
+            block_flags.append(True)
+            in_block = False
+        else:
+            img = parse_image(body)
+            if img is not None:
+                block_flags.append(True)
+                images.append(img)
+            else:
+                block_flags.append(False)
+                in_block = False
+    else:
+        block_flags.append(False)
+
+def find_image(addr):
+    containing = [im for im in images if im["start"] <= addr < im["end"]]
+    if containing:
+        # Most specific (greatest start, then smallest end) wins.
+        containing.sort(key=lambda im: (-im["start"], im["end"]))
+        return containing[0]
+    started = [im for im in images if im["start"] <= addr]
+    if started:
+        started.sort(key=lambda im: -im["start"])
+        return started[0]
+    return None
+
+def choose_dwarf(image):
+    if image is not None:
+        if image["uuid_norm"]:
+            # A UUID identifies the exact build. If it is not among the
+            # supplied dSYMs, resolving by name/sole candidate would
+            # silently symbolicate against the wrong build — refuse.
+            return uuid_map.get(image["uuid_norm"])
+        if image["name"] and image["name"] in name_map:
+            return name_map[image["name"]]
+    if len(dwarfs) == 1:
+        return dwarfs[0]
+    return None
+
+def image_matched(image):
+    if image["uuid_norm"]:
+        return image["uuid_norm"] in uuid_map
+    if image["name"] and image["name"] in name_map:
+        return True
+    return False
+
+unmatched = [im for im in images if not image_matched(im)]
+
+# Collect address jobs: addr value -> (dwarf entry, query addr, raw addr, image start)
+jobs = {}
+job_order = []
+for idx, (body, _ending) in enumerate(lines):
+    if block_flags[idx]:
+        continue
+    for m in ADDR_RE.finditer(body):
+        addr = int(m.group(0), 16)
+        if addr in jobs:
+            continue
+        image = find_image(addr)
+        dwarf = choose_dwarf(image)
+        if dwarf is None:
+            jobs[addr] = (None, addr, addr, image["start"] if image else 0)
+        else:
+            if image is not None:
+                vmaddr = dwarf.get("text_vmaddr") or 0
+                query = addr - image["start"] + vmaddr
+            else:
+                query = addr
+            jobs[addr] = (dwarf, query, addr, image["start"] if image else 0)
+        job_order.append(addr)
+
+def parse_fileline(s):
+    s = (s or "").strip()
+    if not s or s == "??":
+        return None
+    m = re.match(r"^(.*):(\d+)(?::(\d+))?$", s)
+    if m:
+        fname, lineno = m.group(1), int(m.group(2))
+        if fname == "??" or lineno == 0:
+            return None
+        return (fname, lineno)
+    return (s, None)
+
+def build_replacement(func_raw, fileline_raw):
+    func = (func_raw or "").strip()
+    if func in ("", "??"):
+        func = None
+    finfo = parse_fileline(fileline_raw)
+    if func and finfo:
+        fname, lineno = finfo
+        return f"{func} ({fname}:{lineno})" if lineno else f"{func} ({fname})"
+    if func:
+        return func
+    if finfo:
+        fname, lineno = finfo
+        return f"({fname}:{lineno})" if lineno else f"({fname})"
+    return None
+
+def parse_llvm_output(out, n):
+    """Parse llvm-symbolizer stdout into per-query replacements or None.
+
+    Real GNU-style output has NO blank-line separators (exactly two lines
+    per address: function, file:line) while the default style separates
+    addresses with blank lines. Accept both: blank-separated blocks when
+    their count matches, otherwise consecutive (function, file) pairs.
+    Inline chains (extra pairs per address) match neither and fail, so
+    run_llvm can rescue them with the blank-separated default style.
+    """
+    if n == 0:
+        return []
+    if not out.strip():
+        return None
+    blocks = [b for b in re.split(r"\n[ \t]*\n", out.strip()) if b.strip() != ""]
+    pairs = []
+    if len(blocks) == n:
+        for block in blocks:
+            blines = [ln.strip() for ln in block.splitlines() if ln.strip() != ""]
+            pairs.append((blines[0] if blines else "",
+                          blines[1] if len(blines) > 1 else ""))
+    else:
+        nonempty = [ln.strip() for ln in out.splitlines() if ln.strip() != ""]
+        if len(nonempty) != 2 * n:
+            return None
+        pairs = [(nonempty[2 * i], nonempty[2 * i + 1]) for i in range(n)]
+    return [build_replacement(func, fileline) for func, fileline in pairs]
+
+def run_llvm_once(dwarf_path, queries, gnu):
+    cmd = [backend, f"--obj={dwarf_path}"]
+    if gnu:
+        cmd.append("--output-style=GNU")
+    cmd += [f"0x{q:x}" for q in queries]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=max(1, timeout_s))
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_llvm_output(proc.stdout, len(queries))
+
+def run_llvm(dwarf_path, queries):
+    """Return list of replacement-or-None per query, or None on failure.
+
+    Primary invocation is the specified GNU-style one. If its output
+    cannot be segmented per address (e.g. inlined frames expand beyond
+    two lines per address), retry once in the default style, whose
+    blank-line separators remain unambiguous.
+    """
+    if not queries:
+        return []
+    results = run_llvm_once(dwarf_path, queries, gnu=True)
+    if results is not None:
+        return results
+    return run_llvm_once(dwarf_path, queries, gnu=False)
+
+def run_atos(dwarf_path, image_start, queries):
+    if not queries:
+        return []
+    cmd = [backend, "-o", dwarf_path, "-arch", "arm64",
+           "-l", f"0x{image_start:x}"]
+    cmd += [f"0x{q:x}" for q in queries]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=max(1, timeout_s))
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    out_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip() != ""]
+    if len(out_lines) != len(queries):
+        return None
+    results = []
+    for ln in out_lines:
+        if re.match(r"^0x[0-9a-fA-F]+$", ln):
+            results.append(None)
+            continue
+        m = re.match(r"^(.*?)\s*\((.*):(\d+)\)$", ln)
+        if m:
+            results.append(build_replacement(m.group(1), f"{m.group(2)}:{m.group(3)}"))
+            continue
+        m = re.match(r"^(.*?)\s*\((.*)\)$", ln)
+        if m:
+            results.append(build_replacement(m.group(1), m.group(2)))
+            continue
+        results.append(build_replacement(ln, ""))
+    return results
+
+resolved_map = {}
+
+if mode == "llvm":
+    # Group by DWARF path preserving first-appearance order.
+    groups = {}
+    for addr in job_order:
+        dwarf, query, raw, _istart = jobs[addr]
+        if dwarf is None:
+            continue
+        groups.setdefault(dwarf["path"], []).append((addr, query, raw))
+    retry = {}  # dwarf path -> [(addr, raw)]
+    for dwarf_path, items in groups.items():
+        queries = [q for (_a, q, _r) in items]
+        results = run_llvm(dwarf_path, queries)
+        if results is None:
+            results = [None] * len(items)
+        for (addr, query, raw), repl in zip(items, results):
+            if repl:
+                resolved_map[addr] = repl
+            elif query != raw:
+                retry.setdefault(dwarf_path, []).append((addr, raw))
+    for dwarf_path, items in retry.items():
+        queries = [r for (_a, r) in items]
+        results = run_llvm(dwarf_path, queries)
+        if results is None:
+            continue
+        for (addr, _r), repl in zip(items, results):
+            if repl:
+                resolved_map[addr] = repl
+elif mode == "atos":
+    groups = {}
+    for addr in job_order:
+        dwarf, query, raw, istart = jobs[addr]
+        if dwarf is None:
+            continue
+        groups.setdefault((dwarf["path"], istart), []).append((addr, raw))
+    for (dwarf_path, istart), items in groups.items():
+        queries = [r for (_a, r) in items]
+        results = run_atos(dwarf_path, istart, queries)
+        if results is None:
+            continue
+        for (addr, _r), repl in zip(items, results):
+            if repl:
+                resolved_map[addr] = repl
+else:
+    die(f"unknown backend mode: {mode}")
+
+resolved_count = 0
+out_parts = []
+for idx, (body, ending) in enumerate(lines):
+    if block_flags[idx]:
+        out_parts.append(body + ending)
+        continue
+    holder = [0]
+    def repl_fn(m, holder=holder):
+        val = int(m.group(0), 16)
+        repl = resolved_map.get(val)
+        if repl:
+            holder[0] += 1
+            return repl
+        return m.group(0)
+    new_body = ADDR_RE.sub(repl_fn, body)
+    resolved_count += holder[0]
+    out_parts.append(new_body + ending)
+
+try:
+    with open(out_path, "w", encoding="utf-8", newline="") as fh:
+        fh.write("".join(out_parts))
+except Exception as exc:
+    die(f"could not write symbolicated output {out_path}: {exc}")
+
+unresolved = sum(1 for a in jobs if a not in resolved_map)
+meta = {
+    "resolved_count": resolved_count,
+    "unresolved_count": unresolved,
+    "has_binary_images": has_block,
+    "unmatched": [
+        {"name": im["name"], "uuid": im["uuid_raw"]} for im in unmatched
+    ],
+}
+try:
+    with open(meta_path, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh)
+except Exception as exc:
+    die(f"could not write metadata {meta_path}: {exc}")
+FALLPY
+if [ "$FALLBACK_RC" -ne 0 ]; then
+  printf '%s: ERROR: %s backend failed to produce output\n' "$PROG" "$BACKEND_MODE" >&2
+  exit 1
+fi
+
+RESOLVED_COUNT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("resolved_count", 0))' "$META_JSON" 2>/dev/null || printf '0')"
+UNMATCHED_COUNT="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("unmatched", [])))' "$META_JSON" 2>/dev/null || printf '0')"
+
+if ! write_output "$SYMBOLICATED"; then
+  printf '%s: ERROR: failed to write output to %s\n' "$PROG" "${OUTPUT_RAW:-stdout}" >&2
+  exit 1
+fi
+
+if [ "$UNMATCHED_COUNT" -gt 0 ]; then
+  python3 -c '
+import json, sys
+for im in json.load(open(sys.argv[1])).get("unmatched", []):
+    name = im.get("name") or "(unknown)"
+    uuid = im.get("uuid")
+    if uuid:
+        print(f"unmatched binary image: {name} <{uuid}> (no matching dSYM; add the dSYM whose UUID is {uuid})")
+    else:
+        print(f"unmatched binary image: {name} (no matching dSYM)")
+' "$META_JSON" >&2 || true
+  printf '%s: %s unmatched binary image(s) (no matching dSYM); partial output written with %s resolved address(es)\n' \
+    "$PROG" "$UNMATCHED_COUNT" "$RESOLVED_COUNT" >&2
+fi
+
+if [ "$RESOLVED_COUNT" -eq 0 ]; then
+  printf '%s: warning: no addresses could be symbolicated; check that the dSYMs match the crash build (UUIDs in manifest.json)\n' "$PROG" >&2
+  exit 1
+fi
+
+if [ "$UNMATCHED_COUNT" -gt 0 ]; then
+  exit 1
+fi
+
+exit 0

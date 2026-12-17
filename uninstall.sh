@@ -30,7 +30,8 @@ esac
 
 rm -f "$BIN_DIR/simbox-flutter-debug" "$BIN_DIR/simbox-flutter-doctor" "$BIN_DIR/simbox-flutter-build-ipa" \
       "$BIN_DIR/simbox-flutter-device" "$BIN_DIR/simbox-flutter-build-simulator" \
-      "$BIN_DIR/simbox-flutter-install-ipa" "$BIN_DIR/simbox-flutter-logs" "$BIN_DIR/simbox-flutter-test"
+      "$BIN_DIR/simbox-flutter-install-ipa" "$BIN_DIR/simbox-flutter-logs" "$BIN_DIR/simbox-flutter-test" \
+      "$BIN_DIR/simbox-flutter-symbolicate"
 
 if [ -f "$CONFIG_FILE" ]; then
   ADAPTER_DIR="$ADAPTER_DIR" CONFIG_FILE="$CONFIG_FILE" python3 <<'PY'

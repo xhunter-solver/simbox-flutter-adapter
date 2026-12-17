@@ -40,13 +40,14 @@ case "${1:-}" in
 esac
 
 for file in "$ADAPTER_SRC/common.sh" "$ADAPTER_SRC/command-common.sh" "$ADAPTER_SRC/refresh-registry.sh" \
-            "$ADAPTER_SRC/flavor.sh" "$ADAPTER_SRC/signing.sh" \
+            "$ADAPTER_SRC/flavor.sh" "$ADAPTER_SRC/signing.sh" "$ADAPTER_SRC/dsyms.sh" \
             "$ADAPTER_SRC/ping.sh" "$ADAPTER_SRC/post_build.sh" \
             "$ADAPTER_SRC/install.sh" "$ADAPTER_SRC/uninstall.sh" "$ADAPTER_SRC/run_debug.sh" \
             "$BIN_SRC/simbox-flutter-debug" "$BIN_SRC/simbox-flutter-doctor" \
             "$BIN_SRC/simbox-flutter-build-ipa" "$BIN_SRC/simbox-flutter-device" \
             "$BIN_SRC/simbox-flutter-build-simulator" "$BIN_SRC/simbox-flutter-install-ipa" \
-            "$BIN_SRC/simbox-flutter-logs" "$BIN_SRC/simbox-flutter-test"; do
+            "$BIN_SRC/simbox-flutter-logs" "$BIN_SRC/simbox-flutter-test" \
+            "$BIN_SRC/simbox-flutter-symbolicate"; do
   [ -f "$file" ] || { printf 'Missing source file: %s\n' "$file" >&2; exit 1; }
 done
 
@@ -60,7 +61,7 @@ chmod +x "$ADAPTER_DIR"/*.sh
 printf 'Installing global commands to %s\n' "$BIN_DIR"
 for cmd in simbox-flutter-debug simbox-flutter-doctor simbox-flutter-build-ipa \
            simbox-flutter-device simbox-flutter-build-simulator simbox-flutter-install-ipa \
-           simbox-flutter-logs simbox-flutter-test; do
+           simbox-flutter-logs simbox-flutter-test simbox-flutter-symbolicate; do
   cp "$BIN_SRC/$cmd" "$BIN_DIR/$cmd"
   chmod +x "$BIN_DIR/$cmd"
 done
@@ -85,6 +86,7 @@ printf '  %s/simbox-flutter-build-simulator\n' "$BIN_DIR"
 printf '  %s/simbox-flutter-install-ipa\n' "$BIN_DIR"
 printf '  %s/simbox-flutter-logs\n' "$BIN_DIR"
 printf '  %s/simbox-flutter-test\n' "$BIN_DIR"
+printf '  %s/simbox-flutter-symbolicate\n' "$BIN_DIR"
 printf '  %s\n' "$ADAPTER_DIR"
 printf '  %s\n' "$CONFIG_FILE"
 
