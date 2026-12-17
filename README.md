@@ -35,12 +35,18 @@ Install it once for your Linux user account, then run any Flutter project from t
 - **Develop Flutter iOS apps entirely on Linux** — build, install, launch, and debug your app in simbox without switching to a Mac.
 - **Run any Flutter project** — use one global command from any project directory, with no pub dependency and no project edits.
 - **Build an iOS IPA** — produce a `.ipa` through simbox, optionally sign and validate it with `--ship`.
+- **Build a simulator-only app** — `simbox-flutter-build-simulator` builds the app for direct install on a simulator, without packaging an IPA.
+- **Install an existing IPA** — `simbox-flutter-install-ipa` installs a `.ipa` you already have, optionally launching it immediately with `--launch`.
 - **Debug in your IDE** — select a simulator, launch with breakpoints, and continue execution through the normal Flutter debug adapter.
 - **Use hot reload and hot restart** — iterate quickly in the terminal or IDE while developing.
+- **Profile and release modes** — run with `simbox-flutter-debug --profile` or `--release` when you are not in a debug session.
 - **See all output in the Debug Console** — Dart `print`, `debugPrint`, and Flutter errors are mirrored as `flutter: ...` lines.
+- **Follow live logs** — `simbox-flutter-logs` streams app output from the terminal, with `--follow`, `--errors-only`, and `--raw` options.
 - **Choose your simulator** — detect and register every x86sim iOS device, then launch the specific device you select.
+- **Manage devices** — `simbox-flutter-device` lists, creates, boots, stops, and deletes simulators, refreshing Flutter's registry automatically so IDEs stay in sync.
 - **Boot on demand** — a stopped selected simulator can be started through your existing simbox launcher while Flutter builds.
-- **Verify everything quickly** — run `simbox-flutter-doctor` to check Flutter, x86sim, adapter hooks, configuration, and devices.
+- **Run integration tests** — `simbox-flutter-test` runs Flutter integration tests on the selected simulator.
+- **Verify everything quickly** — run `simbox-flutter-doctor` to check Flutter, x86sim, adapter hooks, configuration, devices, and registry consistency.
 
 ## See it in action
 
@@ -143,6 +149,41 @@ Use `--ship` when you want simbox to sign and validate the release using your ex
 simbox-flutter-build-ipa --ship ~/work/my_flutter_app
 simbox-flutter-build-ipa --ship --upload ~/work/my_flutter_app
 ```
+
+## More commands
+
+Device management, simulator builds, installing an existing IPA, logs, and tests — all from the terminal:
+
+```bash
+# Manage x86sim devices and keep Flutter's registry in sync
+simbox-flutter-device list
+simbox-flutter-device create <name>
+simbox-flutter-device boot <name>
+simbox-flutter-device stop <name>
+simbox-flutter-device delete <name>
+simbox-flutter-device refresh    # re-register detected devices with Flutter
+
+# Build a simulator-only app (no IPA packaging)
+simbox-flutter-build-simulator ~/work/my_flutter_app
+
+# Install an existing IPA, optionally launching it right away
+simbox-flutter-install-ipa ~/dist/Runner.ipa
+simbox-flutter-install-ipa ~/dist/Runner.ipa --launch
+
+# Follow live logs
+simbox-flutter-logs --follow
+simbox-flutter-logs --follow --errors-only
+simbox-flutter-logs --raw
+
+# Run integration tests on a simulator
+simbox-flutter-test ~/work/my_flutter_app
+
+# Run in profile or release mode instead of debug
+simbox-flutter-debug --profile ~/work/my_flutter_app
+simbox-flutter-debug --release ~/work/my_flutter_app
+```
+
+Run any command with `--help` for its full options.
 
 ## What you get
 
@@ -262,15 +303,22 @@ simbox-flutter-adapter/
 │       └── build-ipa.png
 ├── adapter/
 │   ├── common.sh              # paths, device detection, shared helpers
+│   ├── command-common.sh      # shared helpers for the bin/ commands
+│   ├── refresh-registry.sh    # sync Flutter's custom_devices.json with detected devices
 │   ├── ping.sh                # device readiness hook
 │   ├── post_build.sh          # iOS simulator build hook
 │   ├── install.sh             # simbox install hook
 │   ├── run_debug.sh           # launch, VM discovery, log mirroring
 │   └── uninstall.sh           # stop previously running app
 ├── bin/
-│   ├── simbox-flutter-debug   # one-command terminal launcher
-│   ├── simbox-flutter-build-ipa  # iOS .ipa builder (optional --ship signing)
-│   └── simbox-flutter-doctor  # setup and device checks
+│   ├── simbox-flutter-debug           # one-command terminal launcher
+│   ├── simbox-flutter-build-ipa       # iOS .ipa builder (optional --ship signing)
+│   ├── simbox-flutter-device          # manage devices; refresh the Flutter registry
+│   ├── simbox-flutter-build-simulator # simulator-only app builder
+│   ├── simbox-flutter-install-ipa     # install an existing .ipa (optional --launch)
+│   ├── simbox-flutter-logs            # follow live app/device logs
+│   ├── simbox-flutter-test            # run integration tests on a simulator
+│   └── simbox-flutter-doctor          # setup and device checks
 ├── install.sh                 # global installer
 ├── uninstall.sh               # removes installed adapter files/entries
 ├── LICENSE
@@ -285,6 +333,8 @@ There is intentionally no adapter `pubspec.yaml` or `pubspec.lock`: this is a ho
 |---|---|
 | No devices listed | Create or boot a simulator with simbox, then re-run `./install.sh`. |
 | New device missing in the IDE | Re-run `./install.sh`, then reload Flutter devices or restart the IDE. |
+| IDE does not show a newly created device | Run `simbox-flutter-device refresh`, then reload the IDE's Flutter device list (or restart the IDE). |
+| Registry out of sync | Run `simbox-flutter-doctor`, then `simbox-flutter-device refresh`. |
 | Multiple devices exist | Select one with `--device <name>`; the adapter does not guess. |
 | `simbox-flutter-debug: command not found` | Add `~/.local/bin` to `PATH`. |
 | Flutter or x86sim not found | Run `simbox-flutter-doctor` and set `FLUTTER`, `X86SIM_APPIMAGE`, or `SIMBOX` if needed. |

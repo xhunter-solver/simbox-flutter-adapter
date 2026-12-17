@@ -74,6 +74,14 @@ else
   warn 'simbox-flutter-build-ipa not installed; run ./install.sh'
 fi
 
+for new_cmd in device build-simulator install-ipa logs test; do
+  if [ -x "$HOME/.local/bin/simbox-flutter-$new_cmd" ] || [ -x "$(dirname "$0")/simbox-flutter-$new_cmd" ]; then
+    pass "Installed command: simbox-flutter-$new_cmd"
+  else
+    warn "simbox-flutter-$new_cmd not installed; run ./install.sh"
+  fi
+done
+
 for hook in common.sh ping.sh post_build.sh install.sh uninstall.sh run_debug.sh; do
   if [ -x "$ADAPTER_DIR/$hook" ]; then
     pass "Adapter hook: $hook"
@@ -136,6 +144,59 @@ for phone in phones:
     warn 'No x86sim devices are currently detected'
   else
     fail 'Could not read x86sim device list'
+  fi
+fi
+
+# Registry consistency: adapter entries in custom_devices.json should match
+# the detected devices above. Warn only; `simbox-flutter-device refresh` fixes drift.
+if [ -f "$CONFIG_FILE" ] && [ "${DEVICE_ROWS+x}" = x ]; then
+  REGISTRY_IDS="$(
+    python3 - "$CONFIG_FILE" "$ADAPTER_DIR" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        data = json.load(handle)
+except Exception:
+    raise SystemExit(0)
+if isinstance(data, dict):
+    entries = data.get("custom-devices", [])
+elif isinstance(data, list):
+    entries = data
+else:
+    entries = []
+if not isinstance(entries, list):
+    entries = []
+adapter_dir = sys.argv[2]
+for entry in entries:
+    if adapter_dir not in json.dumps(entry):
+        continue
+    entry_id = entry.get("id") if isinstance(entry, dict) else None
+    if entry_id:
+        print(entry_id)
+PY
+  )" || REGISTRY_IDS=''
+
+  DETECTED_NAMES="$(printf '%s\n' "$DEVICE_ROWS" | cut -f1 | sed '/^$/d' | sort -u)"
+  REGISTRY_IDS_SORTED="$(printf '%s\n' "$REGISTRY_IDS" | sed '/^$/d' | sort -u)"
+
+  if [ "$DETECTED_NAMES" = "$REGISTRY_IDS_SORTED" ]; then
+    pass 'Flutter registry matches detected devices'
+  else
+    MISSING_FROM_REGISTRY=''
+    STALE_IN_REGISTRY=''
+    while IFS= read -r detected_name; do
+      [ -n "$detected_name" ] || continue
+      if ! printf '%s\n' "$REGISTRY_IDS_SORTED" | grep -Fxq -- "$detected_name"; then
+        MISSING_FROM_REGISTRY="${MISSING_FROM_REGISTRY:+$MISSING_FROM_REGISTRY, }$detected_name"
+      fi
+    done <<< "$DETECTED_NAMES"
+    while IFS= read -r registry_id; do
+      [ -n "$registry_id" ] || continue
+      if ! printf '%s\n' "$DETECTED_NAMES" | grep -Fxq -- "$registry_id"; then
+        STALE_IN_REGISTRY="${STALE_IN_REGISTRY:+$STALE_IN_REGISTRY, }$registry_id"
+      fi
+    done <<< "$REGISTRY_IDS_SORTED"
+    warn "Flutter registry does not match detected devices (missing: ${MISSING_FROM_REGISTRY:-none}; stale: ${STALE_IN_REGISTRY:-none}); run 'simbox-flutter-device refresh'"
   fi
 fi
 

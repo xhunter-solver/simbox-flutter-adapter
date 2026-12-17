@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+# simbox-flutter-install-ipa: install an iOS .ipa on an x86sim simulator
+# through simbox (`simbox native install`), optionally launching it.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: simbox-flutter-install-ipa <IPA_PATH> [--device NAME] [--launch] [--terminate] [--timeout SECONDS] [--help]
+
+Install an iOS .ipa on an x86sim simulator through simbox. The bundle
+identifier is read from Payload/<App>.app/Info.plist inside the IPA.
+
+Arguments:
+  IPA_PATH               Path to the .ipa file to install (required)
+
+Options:
+  --device NAME          x86sim device name. When omitted, the device is
+                         resolved from FLUTTER_X86SIM_DEVICE, interactively,
+                         or automatically when exactly one device exists.
+  --launch               Launch the app after installing it
+  --terminate            With --launch, terminate any running instance first
+  --timeout SECONDS      Install timeout in seconds (default: 300)
+  --help                 Show this help
+
+Examples:
+  simbox-flutter-install-ipa ~/dist/Runner.ipa --device iphone18max
+  simbox-flutter-install-ipa ~/dist/Runner.ipa --device iphone18max --launch
+  FLUTTER_X86SIM_DEVICE=iphone13 simbox-flutter-install-ipa ~/dist/Runner.ipa --launch --terminate
+EOF
+}
+
+die() {
+  printf '[simbox-flutter-install-ipa] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+# --help must work even if command-common.sh is absent and even if simbox is
+# missing: handle it before sourcing anything or doing any other checks.
+for _arg in "$@"; do
+  case "$_arg" in
+    --help|-h) usage; exit 0 ;;
+  esac
+done
+
+# Defaults (before sourcing command-common.sh, which may also set these).
+export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+ADAPTER_DIR="${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}"
+SIMBOX="${SIMBOX:-$HOME/.local/bin/simbox}"
+X86SIM_APPIMAGE="${X86SIM_APPIMAGE:-$HOME/.local/share/x86sim/x86sim.AppImage}"
+FLUTTER_HOME="${FLUTTER_HOME:-$HOME/flutter}"
+if [ -z "${FLUTTER:-}" ]; then
+  if command -v flutter >/dev/null 2>&1; then
+    FLUTTER="$(command -v flutter)"
+  elif [ -x "$FLUTTER_HOME/bin/flutter" ]; then
+    FLUTTER="$FLUTTER_HOME/bin/flutter"
+  fi
+fi
+export FLUTTER="${FLUTTER:-}"
+export PATH="$HOME/.local/bin:$FLUTTER_HOME/bin:/usr/local/bin:/usr/bin:/bin${PATH:+:$PATH}"
+QEMU_DEPS="${X86SIM_QEMU_DEPS:-$HOME/.local/lib/qemu-deps}"
+if [ -d "$QEMU_DEPS" ]; then
+  export LD_LIBRARY_PATH="$QEMU_DEPS"
+fi
+
+# Minimal fallback used only when command-common.sh has not been installed
+# (or is not present next to this script in a repo checkout). It is replaced
+# by the shared implementation when that file is sourced below.
+simbox_flutter_resolve_device() {
+  printf '[simbox-flutter-install-ipa] ERROR: could not resolve an x86sim device because command-common.sh was not found. Run ./install.sh from a clone of simbox-flutter-adapter.\n' >&2
+  return 1
+}
+
+IPA_PATH=''
+EXPLICIT_DEVICE=''
+LAUNCH=0
+TERMINATE=0
+TIMEOUT=300
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --device)
+      [ "$#" -ge 2 ] || die '--device requires a device name'
+      [ -n "$2" ] || die '--device requires a device name'
+      EXPLICIT_DEVICE="$2"
+      shift 2
+      ;;
+    --device=*)
+      EXPLICIT_DEVICE="${1#--device=}"
+      [ -n "$EXPLICIT_DEVICE" ] || die '--device requires a device name'
+      shift
+      ;;
+    --launch)
+      LAUNCH=1
+      shift
+      ;;
+    --terminate)
+      TERMINATE=1
+      shift
+      ;;
+    --timeout)
+      [ "$#" -ge 2 ] || die '--timeout requires seconds'
+      TIMEOUT="$2"
+      shift 2
+      ;;
+    --timeout=*)
+      TIMEOUT="${1#--timeout=}"
+      shift
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      while [ "$#" -gt 0 ]; do
+        [ -z "$IPA_PATH" ] || die "Unexpected extra argument: $1"
+        IPA_PATH="$1"
+        shift
+      done
+      ;;
+    -*)
+      die "Unknown option: $1 (try --help)"
+      ;;
+    *)
+      [ -z "$IPA_PATH" ] || die "Unexpected extra argument: $1"
+      IPA_PATH="$1"
+      shift
+      ;;
+  esac
+done
+
+case "$TIMEOUT" in
+  ''|*[!0-9]*) die "--timeout must be a positive integer (seconds): $TIMEOUT" ;;
+esac
+[ "$TIMEOUT" -gt 0 ] || die "--timeout must be a positive integer (seconds): $TIMEOUT"
+
+[ -n "$IPA_PATH" ] || die 'IPA path is required (try --help)'
+[ -f "$IPA_PATH" ] || die "IPA file not found: $IPA_PATH"
+
+command -v python3 >/dev/null 2>&1 || die 'python3 is required to inspect the IPA.'
+
+# Validate the IPA and read its bundle identifier before contacting simbox
+# (and before sourcing shared helpers that may probe devices).
+if ! BUNDLE_ID="$(
+  python3 - "$IPA_PATH" <<'PY'
+import plistlib
+import re
+import sys
+import zipfile
+
+path = sys.argv[1]
+try:
+    archive = zipfile.ZipFile(path)
+except Exception as exc:
+    raise SystemExit(f"Invalid IPA (not a readable zip file): {path}: {exc}")
+
+with archive:
+    candidates = []
+    for name in archive.namelist():
+        if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", name):
+            candidates.append(name)
+    if len(candidates) != 1:
+        found = ", ".join(candidates) if candidates else "none"
+        raise SystemExit(
+            f"Invalid IPA: expected exactly one Payload/<App>.app/Info.plist, "
+            f"found {len(candidates)} ({found}): {path}"
+        )
+    entry = candidates[0]
+    try:
+        info = plistlib.loads(archive.read(entry))
+    except Exception as exc:
+        raise SystemExit(f"Invalid IPA: could not parse {entry}: {exc}")
+
+bundle_id = info.get("CFBundleIdentifier") or ""
+if not isinstance(bundle_id, str) or not bundle_id:
+    raise SystemExit(f"Invalid IPA: missing CFBundleIdentifier in {entry}: {path}")
+print(bundle_id)
+PY
+)"; then
+  die "Could not read a valid bundle identifier from IPA: $IPA_PATH"
+fi
+
+# Source the shared helpers if present:
+#   1. ${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}/command-common.sh
+#   2. $(dirname "$0")/../adapter/command-common.sh
+COMMON_FILE=''
+INSTALLED_COMMON="${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}/command-common.sh"
+REPO_COMMON="$(dirname "$0")/../adapter/command-common.sh"
+if [ -f "$INSTALLED_COMMON" ]; then
+  COMMON_FILE="$INSTALLED_COMMON"
+elif [ -f "$REPO_COMMON" ]; then
+  COMMON_FILE="$REPO_COMMON"
+fi
+if [ -n "$COMMON_FILE" ]; then
+  # shellcheck source=/dev/null
+  . "$COMMON_FILE"
+fi
+
+# Re-apply defaults for anything the sourced file did not set, and prefer
+# its die helper when it provides one.
+SIMBOX="${SIMBOX:-$HOME/.local/bin/simbox}"
+ADAPTER_DIR="${ADAPTER_DIR:-${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}}"
+X86SIM_APPIMAGE="${X86SIM_APPIMAGE:-$HOME/.local/share/x86sim/x86sim.AppImage}"
+export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+if declare -F simbox_flutter_die >/dev/null 2>&1; then
+  die() {
+    simbox_flutter_die "$@"
+    exit 1
+  }
+fi
+
+[ -x "$SIMBOX" ] || command -v "$SIMBOX" >/dev/null 2>&1 \
+  || die "simbox executable not found: $SIMBOX (set SIMBOX to override; run ./install.sh)"
+
+if ! declare -F simbox_flutter_resolve_device >/dev/null 2>&1; then
+  simbox_flutter_resolve_device() {
+    printf '[simbox-flutter-install-ipa] ERROR: could not resolve an x86sim device. Run ./install.sh from a clone of simbox-flutter-adapter.\n' >&2
+    return 1
+  }
+fi
+
+DEVICE=''
+if ! DEVICE="$(simbox_flutter_resolve_device "${EXPLICIT_DEVICE:-}")"; then
+  die "Could not resolve x86sim device${EXPLICIT_DEVICE:+: $EXPLICIT_DEVICE}. Pass --device NAME or run ./install.sh."
+fi
+[ -n "$DEVICE" ] || die 'Could not resolve x86sim device. Pass --device NAME or run ./install.sh.'
+
+printf '[simbox-flutter-install-ipa] Device: %s\n' "$DEVICE"
+printf '[simbox-flutter-install-ipa] IPA: %s\n' "$IPA_PATH"
+printf '[simbox-flutter-install-ipa] Bundle ID: %s\n' "$BUNDLE_ID"
+printf '[simbox-flutter-install-ipa] Installing on %s...\n' "$DEVICE"
+
+INSTALL_RC=0
+"$SIMBOX" native install --timeout "$TIMEOUT" "$DEVICE" "$IPA_PATH" || INSTALL_RC=$?
+if [ "$INSTALL_RC" -ne 0 ]; then
+  printf '[simbox-flutter-install-ipa] ERROR: simbox install failed (exit %s)\n' "$INSTALL_RC" >&2
+  exit "$INSTALL_RC"
+fi
+
+printf '[simbox-flutter-install-ipa] Installed: %s\n' "$BUNDLE_ID"
+
+if [ "$LAUNCH" -eq 1 ]; then
+  LAUNCH_ARGS=()
+  if [ "$TERMINATE" -eq 1 ]; then
+    LAUNCH_ARGS+=(--terminate)
+  fi
+  printf '[simbox-flutter-install-ipa] Launching %s on %s...\n' "$BUNDLE_ID" "$DEVICE"
+  LAUNCH_RC=0
+  "$SIMBOX" native launch "${LAUNCH_ARGS[@]}" "$DEVICE" "$BUNDLE_ID" || LAUNCH_RC=$?
+  if [ "$LAUNCH_RC" -ne 0 ]; then
+    printf '[simbox-flutter-install-ipa] ERROR: simbox launch failed (exit %s)\n' "$LAUNCH_RC" >&2
+    exit "$LAUNCH_RC"
+  fi
+  printf '[simbox-flutter-install-ipa] Launched: %s\n' "$BUNDLE_ID"
+fi

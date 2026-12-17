@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# simbox-flutter-build-simulator: build a Flutter iOS simulator .app on Linux
+# through simbox (`simbox dev flutter build --simulator`), producing:
+#   <project>/build/ios-linux-sim/Runner.app
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: simbox-flutter-build-simulator [PROJECT_DIR] [--output PATH] [--define KEY=VALUE]... [--timeout SECONDS]
+
+Build a Flutter iOS simulator bundle (.app) through simbox and verify it.
+
+Arguments:
+  PROJECT_DIR            Flutter project directory (default: $PWD)
+
+Options:
+  --output PATH          Copy the finished .app bundle to PATH. If PATH ends
+                         with / or is an existing directory, the bundle is
+                         copied into it; otherwise PATH is the exact
+                         destination .app path.
+  --define KEY=VALUE     Dart define passed to the build (repeatable)
+  --timeout SECONDS      Build timeout in seconds (default: 1800)
+  --help                 Show this help
+
+Default output:
+  <project>/build/ios-linux-sim/Runner.app
+
+Examples:
+  simbox-flutter-build-simulator
+  simbox-flutter-build-simulator ~/work/my_flutter_app
+  simbox-flutter-build-simulator ~/work/my_flutter_app --define ENV=prod
+  simbox-flutter-build-simulator ~/work/my_flutter_app --output ~/dist/
+  simbox-flutter-build-simulator ~/work/my_flutter_app --output ~/dist/MyApp.app
+EOF
+}
+
+die() {
+  printf '[simbox-flutter-build-simulator] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+# --help must work even if command-common.sh is absent and even if simbox is
+# missing: handle it before sourcing anything or doing any other checks.
+for _arg in "$@"; do
+  case "$_arg" in
+    --help|-h) usage; exit 0 ;;
+  esac
+done
+
+# Defaults (before sourcing command-common.sh, which may also set these).
+export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+ADAPTER_DIR="${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}"
+SIMBOX="${SIMBOX:-$HOME/.local/bin/simbox}"
+X86SIM_APPIMAGE="${X86SIM_APPIMAGE:-$HOME/.local/share/x86sim/x86sim.AppImage}"
+FLUTTER_HOME="${FLUTTER_HOME:-$HOME/flutter}"
+if [ -z "${FLUTTER:-}" ]; then
+  if command -v flutter >/dev/null 2>&1; then
+    FLUTTER="$(command -v flutter)"
+  elif [ -x "$FLUTTER_HOME/bin/flutter" ]; then
+    FLUTTER="$FLUTTER_HOME/bin/flutter"
+  fi
+fi
+export FLUTTER="${FLUTTER:-}"
+export PATH="$HOME/.local/bin:$FLUTTER_HOME/bin:/usr/local/bin:/usr/bin:/bin${PATH:+:$PATH}"
+QEMU_DEPS="${X86SIM_QEMU_DEPS:-$HOME/.local/lib/qemu-deps}"
+if [ -d "$QEMU_DEPS" ]; then
+  export LD_LIBRARY_PATH="$QEMU_DEPS"
+fi
+
+# Minimal fallback used only when command-common.sh has not been installed
+# (or is not present next to this script in a repo checkout).
+simbox_flutter_resolve_device() {
+  printf '[simbox-flutter-build-simulator] ERROR: device resolution is unavailable because command-common.sh was not found. Run ./install.sh from a clone of simbox-flutter-adapter.\n' >&2
+  return 1
+}
+
+PROJECT_DIR=''
+OUTPUT_PATH=''
+TIMEOUT=1800
+DEFINE_ARGS=()
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output)
+      [ "$#" -ge 2 ] || die '--output requires a path'
+      [ -n "$2" ] || die '--output requires a path'
+      OUTPUT_PATH="$2"
+      shift 2
+      ;;
+    --output=*)
+      OUTPUT_PATH="${1#--output=}"
+      [ -n "$OUTPUT_PATH" ] || die '--output requires a path'
+      shift
+      ;;
+    --define)
+      [ "$#" -ge 2 ] || die '--define requires KEY=VALUE'
+      [ -n "$2" ] || die '--define requires KEY=VALUE'
+      DEFINE_ARGS+=(--define "$2")
+      shift 2
+      ;;
+    --define=*)
+      [ -n "${1#--define=}" ] || die '--define requires KEY=VALUE'
+      DEFINE_ARGS+=(--define "${1#--define=}")
+      shift
+      ;;
+    --timeout)
+      [ "$#" -ge 2 ] || die '--timeout requires seconds'
+      TIMEOUT="$2"
+      shift 2
+      ;;
+    --timeout=*)
+      TIMEOUT="${1#--timeout=}"
+      shift
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      while [ "$#" -gt 0 ]; do
+        [ -z "$PROJECT_DIR" ] || die "Unexpected extra argument: $1"
+        PROJECT_DIR="$1"
+        shift
+      done
+      ;;
+    -*)
+      die "Unknown option: $1 (try --help)"
+      ;;
+    *)
+      [ -z "$PROJECT_DIR" ] || die "Unexpected extra argument: $1"
+      PROJECT_DIR="$1"
+      shift
+      ;;
+  esac
+done
+
+case "$TIMEOUT" in
+  ''|*[!0-9]*) die "--timeout must be a positive integer (seconds): $TIMEOUT" ;;
+esac
+[ "$TIMEOUT" -gt 0 ] || die "--timeout must be a positive integer (seconds): $TIMEOUT"
+
+# Source the shared helpers if present:
+#   1. ${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}/command-common.sh
+#   2. $(dirname "$0")/../adapter/command-common.sh
+COMMON_FILE=''
+INSTALLED_COMMON="${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}/command-common.sh"
+REPO_COMMON="$(dirname "$0")/../adapter/command-common.sh"
+if [ -f "$INSTALLED_COMMON" ]; then
+  COMMON_FILE="$INSTALLED_COMMON"
+elif [ -f "$REPO_COMMON" ]; then
+  COMMON_FILE="$REPO_COMMON"
+fi
+if [ -n "$COMMON_FILE" ]; then
+  # shellcheck source=/dev/null
+  . "$COMMON_FILE"
+fi
+
+# Re-apply defaults for anything the sourced file did not set, and prefer
+# its die helper when it provides one.
+SIMBOX="${SIMBOX:-$HOME/.local/bin/simbox}"
+ADAPTER_DIR="${ADAPTER_DIR:-${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}}"
+X86SIM_APPIMAGE="${X86SIM_APPIMAGE:-$HOME/.local/share/x86sim/x86sim.AppImage}"
+export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+if declare -F simbox_flutter_die >/dev/null 2>&1; then
+  die() {
+    simbox_flutter_die "$@"
+    exit 1
+  }
+fi
+
+command -v python3 >/dev/null 2>&1 || die 'python3 is required to inspect the built bundle.'
+[ -x "$SIMBOX" ] || command -v "$SIMBOX" >/dev/null 2>&1 \
+  || die "simbox executable not found: $SIMBOX (set SIMBOX to override; run ./install.sh)"
+
+PROJECT_DIR="${PROJECT_DIR:-$PWD}"
+[ -d "$PROJECT_DIR" ] || die "Project directory not found: $PROJECT_DIR"
+PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)" || die "Cannot enter project directory: $PROJECT_DIR"
+
+if declare -F simbox_flutter_validate_project >/dev/null 2>&1; then
+  simbox_flutter_validate_project "$PROJECT_DIR" \
+    || die "Not a Flutter project (pubspec.yaml missing): $PROJECT_DIR"
+else
+  [ -f "$PROJECT_DIR/pubspec.yaml" ] \
+    || die "Not a Flutter project (pubspec.yaml missing): $PROJECT_DIR"
+fi
+
+printf '[simbox-flutter-build-simulator] Project: %s\n' "$PROJECT_DIR"
+printf '[simbox-flutter-build-simulator] Building iOS simulator bundle with simbox...\n'
+
+BUILD_RC=0
+timeout "$TIMEOUT" "$SIMBOX" dev flutter build --simulator "${DEFINE_ARGS[@]}" --timeout "$TIMEOUT" "$PROJECT_DIR" || BUILD_RC=$?
+if [ "$BUILD_RC" -ne 0 ]; then
+  printf '[simbox-flutter-build-simulator] ERROR: simbox build failed (exit %s)\n' "$BUILD_RC" >&2
+  exit "$BUILD_RC"
+fi
+
+APP_PATH="$PROJECT_DIR/build/ios-linux-sim/Runner.app"
+if [ ! -d "$APP_PATH" ]; then
+  APP_PATH="$(
+    find "$PROJECT_DIR/build/ios-linux-sim" -maxdepth 1 -type d -name '*.app' -printf '%T@ %p\n' 2>/dev/null \
+      | sort -nr | head -n 1 | cut -d' ' -f2- || true
+  )"
+fi
+[ -n "${APP_PATH:-}" ] && [ -d "$APP_PATH" ] \
+  || die 'Build reported success but no .app bundle was found under <project>/build/ios-linux-sim.'
+
+[ -f "$APP_PATH/Info.plist" ] || die "Built bundle is missing Info.plist: $APP_PATH/Info.plist"
+
+if ! BUNDLE_ID="$(
+  python3 - "$APP_PATH/Info.plist" <<'PY'
+import plistlib
+import sys
+
+try:
+    with open(sys.argv[1], "rb") as handle:
+        info = plistlib.load(handle)
+except Exception as exc:
+    raise SystemExit(f"Could not read Info.plist {sys.argv[1]}: {exc}")
+bundle_id = info.get("CFBundleIdentifier") or ""
+if not isinstance(bundle_id, str) or not bundle_id:
+    raise SystemExit(f"Missing CFBundleIdentifier in {sys.argv[1]}")
+print(bundle_id)
+PY
+)"; then
+  die "Could not read CFBundleIdentifier from: $APP_PATH/Info.plist"
+fi
+
+FINAL_PATH="$APP_PATH"
+if [ -n "$OUTPUT_PATH" ]; then
+  # A path ending in / or an existing non-.app directory is a container:
+  # copy the bundle into it. Any other path (including an existing *.app,
+  # which may be the source bundle itself) is the exact destination.
+  DEST_IS_DIR=0
+  case "$OUTPUT_PATH" in
+    */) DEST_IS_DIR=1 ;;
+    *.app) DEST_IS_DIR=0 ;;
+    *)
+      if [ -d "$OUTPUT_PATH" ]; then
+        DEST_IS_DIR=1
+      fi
+      ;;
+  esac
+  if [ "$DEST_IS_DIR" -eq 1 ]; then
+    DEST_DIR="${OUTPUT_PATH%/}"
+    [ -n "$DEST_DIR" ] || DEST_DIR='/'
+    FINAL_PATH="$DEST_DIR/$(basename "$APP_PATH")"
+  else
+    FINAL_PATH="$OUTPUT_PATH"
+  fi
+
+  mkdir -p "$(dirname "$FINAL_PATH")" || die "Could not create output directory: $(dirname "$FINAL_PATH")"
+
+  FINAL_PARENT_ABS="$(cd "$(dirname "$FINAL_PATH")" && pwd)"
+  FINAL_ABS="$FINAL_PARENT_ABS/$(basename "$FINAL_PATH")"
+  APP_PARENT_ABS="$(cd "$(dirname "$APP_PATH")" && pwd)"
+  APP_ABS="$APP_PARENT_ABS/$(basename "$APP_PATH")"
+
+  if [ "$FINAL_ABS" != "$APP_ABS" ]; then
+    if [ -e "$FINAL_PATH" ] || [ -L "$FINAL_PATH" ]; then
+      rm -rf "$FINAL_PATH"
+    fi
+    cp -a "$APP_PATH" "$FINAL_PATH" || die "Failed to copy bundle to: $FINAL_PATH"
+  fi
+  FINAL_PATH="$FINAL_ABS"
+fi
+
+SIZE="$(du -sh "$FINAL_PATH" 2>/dev/null | awk '{print $1}')" || SIZE=''
+if [ -z "$SIZE" ]; then
+  SIZE="$(stat -c%s "$FINAL_PATH" 2>/dev/null || printf 'unknown')"
+fi
+
+printf '[simbox-flutter-build-simulator] Project: %s\n' "$PROJECT_DIR"
+printf '[simbox-flutter-build-simulator] Bundle ID: %s\n' "$BUNDLE_ID"
+printf '[simbox-flutter-build-simulator] App: %s\n' "$FINAL_PATH"
+printf '[simbox-flutter-build-simulator] Size: %s\n' "$SIZE"

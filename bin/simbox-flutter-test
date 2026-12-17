@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+# simbox-flutter-test: run a Flutter project's integration tests on an
+# x86sim device with one global command, teeing output to a log file.
+set -uo pipefail
+
+export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+
+ADAPTER_DIR="${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}"
+SIMBOX="${SIMBOX:-$HOME/.local/bin/simbox}"
+X86SIM_APPIMAGE="${X86SIM_APPIMAGE:-$HOME/.local/share/x86sim/x86sim.AppImage}"
+FLUTTER_HOME="${FLUTTER_HOME:-$HOME/flutter}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  simbox-flutter-test [PROJECT_DIR] [--device NAME] [--target RELPATH]
+                      [--timeout S] [-- FLUTTER_TEST_ARGS...]
+  simbox-flutter-test --help
+
+Run `flutter test -d DEVICE TARGET` from the project directory and tee
+the output to <PROJECT_DIR>/build/simbox-flutter/test.log. Exits with
+Flutter's exit code.
+
+Options:
+  PROJECT_DIR             Flutter project directory (default: .)
+  --device NAME           x86sim device to test on
+                          (default: FLUTTER_X86SIM_DEVICE, the only
+                          device, or an interactive choice)
+  --target RELPATH        Test file or directory under the project
+                          (default: integration_test)
+  --timeout S             Kill the test run after S seconds
+  -- FLUTTER_TEST_ARGS...  Extra arguments passed to `flutter test`
+  --help                  Show this help
+
+The project must declare the integration_test package under
+dev_dependencies in pubspec.yaml.
+
+Examples:
+  simbox-flutter-test
+  simbox-flutter-test ~/work/my_app
+  simbox-flutter-test --device iphone18max ~/work/my_app
+  simbox-flutter-test --target integration_test/login_test.dart ~/work/my_app
+  simbox-flutter-test ~/work/my_app -- --reporter expanded
+  simbox-flutter-test --timeout 600 ~/work/my_app
+
+Environment:
+  FLUTTER_X86SIM_DEVICE   Device to use when --device is not given.
+  FLUTTER                 Flutter executable to use.
+EOF
+}
+
+# --help must exit 0 before any project/device checks (and before sourcing).
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    --help|-h) usage; exit 0 ;;
+  esac
+done
+
+# Shared command helpers, when installed. Fallback order:
+#   1. $SIMBOX_FLUTTER_ADAPTER_DIR/command-common.sh (installed location)
+#   2. ../adapter/command-common.sh (repository checkout layout)
+if [ -f "${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}/command-common.sh" ]; then
+  # shellcheck disable=SC1091
+  . "${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}/command-common.sh"
+elif [ -f "$(dirname "$0")/../adapter/command-common.sh" ]; then
+  # shellcheck disable=SC1091
+  . "$(dirname "$0")/../adapter/command-common.sh"
+fi
+
+# Minimal inline fallbacks, used only when command-common.sh is absent
+# (or does not provide the function).
+SIMBOX="${SIMBOX:-$HOME/.local/bin/simbox}"
+X86SIM_APPIMAGE="${X86SIM_APPIMAGE:-$HOME/.local/share/x86sim/x86sim.AppImage}"
+ADAPTER_DIR="${ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}"
+if [ -z "${FLUTTER:-}" ]; then
+  if command -v flutter >/dev/null 2>&1; then
+    FLUTTER="$(command -v flutter)"
+  elif [ -x "$HOME/flutter/bin/flutter" ]; then
+    FLUTTER="$HOME/flutter/bin/flutter"
+  elif [ -x "${FLUTTER_HOME:-$HOME/flutter}/bin/flutter" ]; then
+    FLUTTER="${FLUTTER_HOME:-$HOME/flutter}/bin/flutter"
+  fi
+fi
+export SIMBOX X86SIM_APPIMAGE ADAPTER_DIR
+export FLUTTER="${FLUTTER:-}"
+
+if ! declare -F simbox_flutter_die >/dev/null 2>&1; then
+  simbox_flutter_die() {
+    printf '[simbox-flutter-test] ERROR: %s\n' "$*" >&2
+    exit 1
+  }
+fi
+
+if ! declare -F simbox_flutter_list_device_rows >/dev/null 2>&1; then
+  # Prints one TSV row per device: name<TAB>model<TAB>os<TAB>state
+  simbox_flutter_list_device_rows() {
+    [ -x "$X86SIM_APPIMAGE" ] || return 0
+    timeout 15 "$X86SIM_APPIMAGE" x86sim device list --json 2>/dev/null \
+      | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for phone in data.get("phones", []):
+    name = phone.get("name") or ""
+    if not name:
+        continue
+    print("\t".join([
+        name,
+        phone.get("model") or "",
+        phone.get("os") or "",
+        phone.get("state") or "unknown",
+    ]))
+' 2>/dev/null || true
+  }
+fi
+
+if ! declare -F simbox_flutter_print_devices >/dev/null 2>&1; then
+  simbox_flutter_print_devices() {
+    local selected="${1:-}"
+    local rows name model os state marker
+    rows="$(simbox_flutter_list_device_rows)"
+    if [ -z "$rows" ]; then
+      printf 'No x86sim iOS devices detected.\n' >&2
+      printf 'Create or boot one with simbox, then run: ./install.sh\n' >&2
+      return 1
+    fi
+    printf '%-24s %-24s %-12s %s\n' 'DEVICE ID' 'MODEL' 'OS' 'STATE'
+    while IFS=$'\t' read -r name model os state; do
+      marker=''
+      [ "$name" = "$selected" ] && marker='  <-- selected'
+      printf '%-24s %-24s %-12s %s%s\n' "$name" "$model" "$os" "$state" "$marker"
+    done <<< "$rows"
+  }
+fi
+
+if ! declare -F simbox_flutter_device_exists >/dev/null 2>&1; then
+  simbox_flutter_device_exists() {
+    local wanted="$1" rows name _rest
+    rows="$(simbox_flutter_list_device_rows)"
+    while IFS=$'\t' read -r name _rest; do
+      [ "$name" = "$wanted" ] && return 0
+    done <<< "$rows"
+    return 1
+  }
+fi
+
+if ! declare -F simbox_flutter_resolve_device >/dev/null 2>&1; then
+  # stdout is the device name only; all diagnostics go to stderr.
+  simbox_flutter_resolve_device() {
+    local explicit="${1:-}"
+    local rows count first
+    rows="$(simbox_flutter_list_device_rows)"
+    if [ -z "$rows" ]; then
+      printf 'No x86sim iOS devices detected.\n' >&2
+      printf 'Create or boot a simulator, then run ./install.sh to register it with Flutter.\n' >&2
+      exit 1
+    fi
+
+    count="$(printf '%s\n' "$rows" | wc -l)"
+    first="$(printf '%s\n' "$rows" | head -n 1 | cut -f1)"
+
+    if [ -n "$explicit" ]; then
+      if ! simbox_flutter_device_exists "$explicit"; then
+        printf 'Device not found: %s\n\n' "$explicit" >&2
+        simbox_flutter_print_devices >&2
+        exit 1
+      fi
+      printf '%s' "$explicit"
+      return 0
+    fi
+
+    if [ -n "${FLUTTER_X86SIM_DEVICE:-}" ]; then
+      if ! simbox_flutter_device_exists "$FLUTTER_X86SIM_DEVICE"; then
+        printf 'FLUTTER_X86SIM_DEVICE device not found: %s\n\n' "$FLUTTER_X86SIM_DEVICE" >&2
+        simbox_flutter_print_devices >&2
+        exit 1
+      fi
+      printf '%s' "$FLUTTER_X86SIM_DEVICE"
+      return 0
+    fi
+
+    if [ "$count" -eq 1 ]; then
+      printf '%s' "$first"
+      return 0
+    fi
+
+    if [ -t 0 ]; then
+      local -a names=()
+      local name _model _os _state choice i=1
+      while IFS=$'\t' read -r name _model _os _state; do
+        names+=("$name")
+        printf '  %d) %s\n' "$i" "$name" >&2
+        i=$((i + 1))
+      done <<< "$rows"
+      printf 'Available x86sim devices:\n' >&2
+      read -r -p 'Select device number: ' choice < /dev/tty || exit 1
+      case "$choice" in
+        ''|*[!0-9]*) printf 'Invalid selection: %s\n' "$choice" >&2; exit 1 ;;
+      esac
+      if [ "$choice" -lt 1 ] || [ "$choice" -gt "${#names[@]}" ]; then
+        printf 'Selection out of range: %s\n' "$choice" >&2
+        exit 1
+      fi
+      printf '%s' "${names[$((choice - 1))]}"
+      return 0
+    fi
+
+    printf 'Multiple x86sim devices found; choose one:\n\n' >&2
+    simbox_flutter_print_devices >&2
+    printf '\nRe-run with: simbox-flutter-test --device <name> [project]\n' >&2
+    exit 2
+  }
+fi
+
+if ! declare -F simbox_flutter_validate_project >/dev/null 2>&1; then
+  # Prints the validated project directory on success.
+  simbox_flutter_validate_project() {
+    local dir="${1:-$PWD}"
+    [ -f "$dir/pubspec.yaml" ] \
+      || simbox_flutter_die "Not a Flutter project (pubspec.yaml missing): $dir"
+    printf '%s\n' "$dir"
+  }
+fi
+
+PROJECT_DIR=''
+EXPLICIT_DEVICE=''
+TARGET=''
+TARGET_SET=0
+TIMEOUT=''
+TIMEOUT_SET=0
+EXTRA_ARGS=()
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --device)
+      [ "$#" -ge 2 ] || simbox_flutter_die '--device requires a device name'
+      EXPLICIT_DEVICE="$2"
+      shift 2
+      ;;
+    --device=*)
+      EXPLICIT_DEVICE="${1#--device=}"
+      shift
+      ;;
+    --target)
+      [ "$#" -ge 2 ] || simbox_flutter_die '--target requires a path'
+      TARGET="$2"
+      TARGET_SET=1
+      shift 2
+      ;;
+    --target=*)
+      TARGET="${1#--target=}"
+      TARGET_SET=1
+      shift
+      ;;
+    --timeout)
+      [ "$#" -ge 2 ] || simbox_flutter_die '--timeout requires seconds'
+      TIMEOUT="$2"
+      TIMEOUT_SET=1
+      shift 2
+      ;;
+    --timeout=*)
+      TIMEOUT="${1#--timeout=}"
+      TIMEOUT_SET=1
+      shift
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      EXTRA_ARGS=("$@")
+      break
+      ;;
+    -*)
+      simbox_flutter_die "Unknown option: $1 (try --help; pass flutter test args after --)"
+      ;;
+    *)
+      [ -z "$PROJECT_DIR" ] || simbox_flutter_die "Unexpected extra argument: $1"
+      PROJECT_DIR="$1"
+      shift
+      ;;
+  esac
+done
+
+if [ "$TIMEOUT_SET" -eq 1 ]; then
+  case "$TIMEOUT" in
+    ''|*[!0-9]*) simbox_flutter_die "--timeout must be a non-negative integer number of seconds: $TIMEOUT" ;;
+  esac
+fi
+
+if [ "$TARGET_SET" -eq 1 ] && [ -z "$TARGET" ]; then
+  simbox_flutter_die '--target requires a path'
+fi
+
+PROJECT_DIR="${PROJECT_DIR:-$PWD}"
+[ -d "$PROJECT_DIR" ] || simbox_flutter_die "Project directory not found: $PROJECT_DIR"
+cd "$PROJECT_DIR" || simbox_flutter_die "Cannot enter project directory: $PROJECT_DIR"
+PROJECT_DIR="$PWD"
+
+# Validate via the shared helper when available (it may print the resolved
+# project directory; adopt that only if it is a single existing directory),
+# then check pubspec.yaml ourselves so the error is always explicit.
+VALIDATE_OUTPUT=''
+if VALIDATE_OUTPUT="$(simbox_flutter_validate_project "$PROJECT_DIR")"; then
+  if [ -n "$VALIDATE_OUTPUT" ] && [ -d "$VALIDATE_OUTPUT" ]; then
+    PROJECT_DIR="$VALIDATE_OUTPUT"
+    cd "$PROJECT_DIR" || simbox_flutter_die "Cannot enter project directory: $PROJECT_DIR"
+    PROJECT_DIR="$PWD"
+  fi
+else
+  # simbox_flutter_validate_project already reported the pubspec error.
+  exit 1
+fi
+[ -f "$PROJECT_DIR/pubspec.yaml" ] \
+  || simbox_flutter_die "Not a Flutter project (pubspec.yaml missing): $PROJECT_DIR"
+
+if ! grep -Eq '^[[:space:]]+integration_test:' "$PROJECT_DIR/pubspec.yaml"; then
+  simbox_flutter_die "pubspec.yaml does not declare the integration_test package. Add it under dev_dependencies:
+
+  dev_dependencies:
+    flutter_test:
+      sdk: flutter
+    integration_test:
+      sdk: flutter
+
+(or run: flutter pub add --dev integration_test)"
+fi
+
+if [ "$TARGET_SET" -eq 1 ]; then
+  case "$TARGET" in
+    /*) TARGET_PATH="$TARGET" ;;
+    *) TARGET_PATH="$PROJECT_DIR/$TARGET" ;;
+  esac
+  [ -e "$TARGET_PATH" ] \
+    || simbox_flutter_die "Test target not found: $TARGET (expected under $PROJECT_DIR)"
+  case "$TARGET_PATH" in
+    "$PROJECT_DIR"|"$PROJECT_DIR"/*) ;;
+    *) simbox_flutter_die "Test target must be under the project directory: $TARGET" ;;
+  esac
+else
+  TARGET='integration_test'
+  TARGET_PATH="$PROJECT_DIR/integration_test"
+  if [ ! -e "$TARGET_PATH" ]; then
+    simbox_flutter_die "Default test target not found: $TARGET_PATH
+Create an integration_test/ directory in the project, or pass --target <path> to run a specific test file or directory."
+  fi
+fi
+
+if [ -z "${FLUTTER:-}" ]; then
+  if [ -x "$HOME/flutter/bin/flutter" ]; then
+    FLUTTER="$HOME/flutter/bin/flutter"
+  fi
+fi
+[ -n "${FLUTTER:-}" ] && [ -x "$FLUTTER" ] \
+  || simbox_flutter_die "Flutter executable not found. Set FLUTTER or install Flutter at ~/flutter."
+
+DEVICE="$(simbox_flutter_resolve_device "$EXPLICIT_DEVICE")"
+RESOLVE_RC=$?
+if [ "$RESOLVE_RC" -ne 0 ]; then
+  exit "$RESOLVE_RC"
+fi
+[ -n "$DEVICE" ] || simbox_flutter_die 'Could not resolve an x86sim device. Pass --device <name>.'
+
+cd "$PROJECT_DIR" || simbox_flutter_die "Cannot enter project directory: $PROJECT_DIR"
+
+LOG_DIR="$PROJECT_DIR/build/simbox-flutter"
+mkdir -p "$LOG_DIR" || simbox_flutter_die "Cannot create log directory: $LOG_DIR"
+LOG_FILE="$LOG_DIR/test.log"
+
+printf '[simbox-flutter-test] Project: %s\n' "$PROJECT_DIR"
+printf '[simbox-flutter-test] Device: %s\n' "$DEVICE"
+printf '[simbox-flutter-test] Target: %s\n' "$TARGET"
+printf '[simbox-flutter-test] Log: %s\n' "$LOG_FILE"
+
+set -o pipefail
+if [ "$TIMEOUT_SET" -eq 1 ]; then
+  timeout "$TIMEOUT" "$FLUTTER" test -d "$DEVICE" "$TARGET" "${EXTRA_ARGS[@]}" 2>&1 | tee "$LOG_FILE"
+  TEST_RC=${PIPESTATUS[0]}
+else
+  "$FLUTTER" test -d "$DEVICE" "$TARGET" "${EXTRA_ARGS[@]}" 2>&1 | tee "$LOG_FILE"
+  TEST_RC=${PIPESTATUS[0]}
+fi
+
+printf '[simbox-flutter-test] Log: %s (exit %s)\n' "$LOG_FILE" "$TEST_RC"
+exit "$TEST_RC"

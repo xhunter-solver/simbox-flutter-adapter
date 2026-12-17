@@ -1,0 +1,492 @@
+#!/usr/bin/env bash
+# simbox-flutter-logs: stream a running Runner app's Flutter logs from x86sim.
+#
+# Polls `x86sim logs` for the app's bundle, dedupes lines already seen
+# (like adapter/run_debug.sh's mirror_oslog_lines), and prints the Flutter
+# payloads. Follows by default; use --no-follow for a one-shot dump.
+set -uo pipefail
+
+export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+
+ADAPTER_DIR="${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}"
+SIMBOX="${SIMBOX:-$HOME/.local/bin/simbox}"
+X86SIM_APPIMAGE="${X86SIM_APPIMAGE:-$HOME/.local/share/x86sim/x86sim.AppImage}"
+FLUTTER_HOME="${FLUTTER_HOME:-$HOME/flutter}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  simbox-flutter-logs [--device NAME] [--bundle-id ID] [--lines N] [--interval S]
+                      [--follow|--no-follow] [--raw] [--errors-only]
+                      [--timeout S] [--help]
+
+Stream the Flutter logs of a running Runner app on an x86sim device.
+The app must already be launched (e.g. with simbox-flutter-debug).
+
+Options:
+  --device NAME       x86sim device to read logs from
+                      (default: FLUTTER_X86SIM_DEVICE, the only device,
+                      or an interactive choice)
+  --bundle-id ID      Bundle id of the app. When omitted, the bundle and
+                      guest pid are discovered from `x86sim ps`.
+  --lines N           Log lines to poll per request (default: 2500)
+  --interval S        Seconds between polls while following (default: 2)
+  --follow            Keep following new log lines (default)
+  --no-follow         Print the current lines once and exit
+  --raw               Print every new log line unchanged (still deduped;
+                      overrides --errors-only)
+  --errors-only       Only print error-like payloads
+  --timeout S         Stop following after S seconds and exit 0
+  --help              Show this help
+
+Examples:
+  simbox-flutter-logs
+  simbox-flutter-logs --device iphone18max
+  simbox-flutter-logs --no-follow --lines 500
+  simbox-flutter-logs --errors-only --timeout 60
+  simbox-flutter-logs --raw --no-follow
+
+Environment:
+  FLUTTER_X86SIM_DEVICE   Device to use when --device is not given.
+  NO_COLOR                Set to disable red error highlighting on a tty.
+EOF
+}
+
+# --help must exit 0 before any project/device checks (and before sourcing).
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    --help|-h) usage; exit 0 ;;
+  esac
+done
+
+# Shared command helpers, when installed. Fallback order:
+#   1. $SIMBOX_FLUTTER_ADAPTER_DIR/command-common.sh (installed location)
+#   2. ../adapter/command-common.sh (repository checkout layout)
+if [ -f "${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}/command-common.sh" ]; then
+  # shellcheck disable=SC1091
+  . "${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}/command-common.sh"
+elif [ -f "$(dirname "$0")/../adapter/command-common.sh" ]; then
+  # shellcheck disable=SC1091
+  . "$(dirname "$0")/../adapter/command-common.sh"
+fi
+
+# Minimal inline fallbacks, used only when command-common.sh is absent
+# (or does not provide the function).
+SIMBOX="${SIMBOX:-$HOME/.local/bin/simbox}"
+X86SIM_APPIMAGE="${X86SIM_APPIMAGE:-$HOME/.local/share/x86sim/x86sim.AppImage}"
+ADAPTER_DIR="${ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}"
+if [ -z "${FLUTTER:-}" ]; then
+  if command -v flutter >/dev/null 2>&1; then
+    FLUTTER="$(command -v flutter)"
+  elif [ -x "$HOME/flutter/bin/flutter" ]; then
+    FLUTTER="$HOME/flutter/bin/flutter"
+  elif [ -x "${FLUTTER_HOME:-$HOME/flutter}/bin/flutter" ]; then
+    FLUTTER="${FLUTTER_HOME:-$HOME/flutter}/bin/flutter"
+  fi
+fi
+export SIMBOX X86SIM_APPIMAGE ADAPTER_DIR
+export FLUTTER="${FLUTTER:-}"
+
+if ! declare -F simbox_flutter_die >/dev/null 2>&1; then
+  simbox_flutter_die() {
+    printf '[simbox-flutter-logs] ERROR: %s\n' "$*" >&2
+    exit 1
+  }
+fi
+
+if ! declare -F simbox_flutter_list_device_rows >/dev/null 2>&1; then
+  # Prints one TSV row per device: name<TAB>model<TAB>os<TAB>state
+  simbox_flutter_list_device_rows() {
+    [ -x "$X86SIM_APPIMAGE" ] || return 0
+    timeout 15 "$X86SIM_APPIMAGE" x86sim device list --json 2>/dev/null \
+      | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for phone in data.get("phones", []):
+    name = phone.get("name") or ""
+    if not name:
+        continue
+    print("\t".join([
+        name,
+        phone.get("model") or "",
+        phone.get("os") or "",
+        phone.get("state") or "unknown",
+    ]))
+' 2>/dev/null || true
+  }
+fi
+
+if ! declare -F simbox_flutter_print_devices >/dev/null 2>&1; then
+  simbox_flutter_print_devices() {
+    local selected="${1:-}"
+    local rows name model os state marker
+    rows="$(simbox_flutter_list_device_rows)"
+    if [ -z "$rows" ]; then
+      printf 'No x86sim iOS devices detected.\n' >&2
+      printf 'Create or boot one with simbox, then run: ./install.sh\n' >&2
+      return 1
+    fi
+    printf '%-24s %-24s %-12s %s\n' 'DEVICE ID' 'MODEL' 'OS' 'STATE'
+    while IFS=$'\t' read -r name model os state; do
+      marker=''
+      [ "$name" = "$selected" ] && marker='  <-- selected'
+      printf '%-24s %-24s %-12s %s%s\n' "$name" "$model" "$os" "$state" "$marker"
+    done <<< "$rows"
+  }
+fi
+
+if ! declare -F simbox_flutter_device_exists >/dev/null 2>&1; then
+  simbox_flutter_device_exists() {
+    local wanted="$1" rows name _rest
+    rows="$(simbox_flutter_list_device_rows)"
+    while IFS=$'\t' read -r name _rest; do
+      [ "$name" = "$wanted" ] && return 0
+    done <<< "$rows"
+    return 1
+  }
+fi
+
+if ! declare -F simbox_flutter_resolve_device >/dev/null 2>&1; then
+  # stdout is the device name only; all diagnostics go to stderr.
+  simbox_flutter_resolve_device() {
+    local explicit="${1:-}"
+    local rows count first
+    rows="$(simbox_flutter_list_device_rows)"
+    if [ -z "$rows" ]; then
+      printf 'No x86sim iOS devices detected.\n' >&2
+      printf 'Create or boot a simulator, then run ./install.sh to register it with Flutter.\n' >&2
+      exit 1
+    fi
+
+    count="$(printf '%s\n' "$rows" | wc -l)"
+    first="$(printf '%s\n' "$rows" | head -n 1 | cut -f1)"
+
+    if [ -n "$explicit" ]; then
+      if ! simbox_flutter_device_exists "$explicit"; then
+        printf 'Device not found: %s\n\n' "$explicit" >&2
+        simbox_flutter_print_devices >&2
+        exit 1
+      fi
+      printf '%s' "$explicit"
+      return 0
+    fi
+
+    if [ -n "${FLUTTER_X86SIM_DEVICE:-}" ]; then
+      if ! simbox_flutter_device_exists "$FLUTTER_X86SIM_DEVICE"; then
+        printf 'FLUTTER_X86SIM_DEVICE device not found: %s\n\n' "$FLUTTER_X86SIM_DEVICE" >&2
+        simbox_flutter_print_devices >&2
+        exit 1
+      fi
+      printf '%s' "$FLUTTER_X86SIM_DEVICE"
+      return 0
+    fi
+
+    if [ "$count" -eq 1 ]; then
+      printf '%s' "$first"
+      return 0
+    fi
+
+    if [ -t 0 ]; then
+      local -a names=()
+      local name _model _os _state choice i=1
+      while IFS=$'\t' read -r name _model _os _state; do
+        names+=("$name")
+        printf '  %d) %s\n' "$i" "$name" >&2
+        i=$((i + 1))
+      done <<< "$rows"
+      printf 'Available x86sim devices:\n' >&2
+      read -r -p 'Select device number: ' choice < /dev/tty || exit 1
+      case "$choice" in
+        ''|*[!0-9]*) printf 'Invalid selection: %s\n' "$choice" >&2; exit 1 ;;
+      esac
+      if [ "$choice" -lt 1 ] || [ "$choice" -gt "${#names[@]}" ]; then
+        printf 'Selection out of range: %s\n' "$choice" >&2
+        exit 1
+      fi
+      printf '%s' "${names[$((choice - 1))]}"
+      return 0
+    fi
+
+    printf 'Multiple x86sim devices found; choose one:\n\n' >&2
+    simbox_flutter_print_devices >&2
+    printf '\nRe-run with: simbox-flutter-logs --device <name>\n' >&2
+    exit 2
+  }
+fi
+
+EXPLICIT_DEVICE=''
+BUNDLE_ID=''
+LINES=2500
+INTERVAL=2
+FOLLOW=1
+RAW=0
+ERRORS_ONLY=0
+TIMEOUT=''
+TIMEOUT_SET=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --device)
+      [ "$#" -ge 2 ] || simbox_flutter_die '--device requires a device name'
+      EXPLICIT_DEVICE="$2"
+      shift 2
+      ;;
+    --device=*)
+      EXPLICIT_DEVICE="${1#--device=}"
+      shift
+      ;;
+    --bundle-id)
+      [ "$#" -ge 2 ] || simbox_flutter_die '--bundle-id requires a bundle id'
+      BUNDLE_ID="$2"
+      shift 2
+      ;;
+    --bundle-id=*)
+      BUNDLE_ID="${1#--bundle-id=}"
+      shift
+      ;;
+    --lines)
+      [ "$#" -ge 2 ] || simbox_flutter_die '--lines requires a number'
+      LINES="$2"
+      shift 2
+      ;;
+    --lines=*)
+      LINES="${1#--lines=}"
+      shift
+      ;;
+    --interval)
+      [ "$#" -ge 2 ] || simbox_flutter_die '--interval requires seconds'
+      INTERVAL="$2"
+      shift 2
+      ;;
+    --interval=*)
+      INTERVAL="${1#--interval=}"
+      shift
+      ;;
+    --follow)
+      FOLLOW=1
+      shift
+      ;;
+    --no-follow)
+      FOLLOW=0
+      shift
+      ;;
+    --raw)
+      RAW=1
+      shift
+      ;;
+    --errors-only)
+      ERRORS_ONLY=1
+      shift
+      ;;
+    --timeout)
+      [ "$#" -ge 2 ] || simbox_flutter_die '--timeout requires seconds'
+      TIMEOUT="$2"
+      TIMEOUT_SET=1
+      shift 2
+      ;;
+    --timeout=*)
+      TIMEOUT="${1#--timeout=}"
+      TIMEOUT_SET=1
+      shift
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    -*)
+      simbox_flutter_die "Unknown option: $1 (try --help)"
+      ;;
+    *)
+      simbox_flutter_die "Unexpected argument: $1 (try --help)"
+      ;;
+  esac
+done
+
+case "$LINES" in
+  ''|*[!0-9]*) simbox_flutter_die "--lines must be a positive integer: $LINES" ;;
+esac
+[ "$LINES" -gt 0 ] || simbox_flutter_die "--lines must be a positive integer: $LINES"
+
+if ! [[ "$INTERVAL" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+  || ! awk -v v="$INTERVAL" 'BEGIN { exit !(v > 0) }'; then
+  simbox_flutter_die "--interval must be a positive number of seconds: $INTERVAL"
+fi
+
+if [ "$TIMEOUT_SET" -eq 1 ]; then
+  case "$TIMEOUT" in
+    ''|*[!0-9]*) simbox_flutter_die "--timeout must be a non-negative integer number of seconds: $TIMEOUT" ;;
+  esac
+fi
+
+[ -x "$X86SIM_APPIMAGE" ] || simbox_flutter_die "x86sim AppImage not found: $X86SIM_APPIMAGE. Run ./install.sh first."
+
+DEVICE="$(simbox_flutter_resolve_device "$EXPLICIT_DEVICE")"
+RESOLVE_RC=$?
+if [ "$RESOLVE_RC" -ne 0 ]; then
+  exit "$RESOLVE_RC"
+fi
+[ -n "$DEVICE" ] || simbox_flutter_die 'Could not resolve an x86sim device. Pass --device <name>.'
+
+# Discover running Runner bundles/guests from `x86sim ps`. Lines look like:
+#   <guest-pid> ... Runner (<bundle-id>) ...
+PS_OUTPUT="$(timeout -k 2 15 "$X86SIM_APPIMAGE" x86sim --phone "$DEVICE" ps 2>/dev/null || true)"
+declare -A BUNDLE_PID=()
+CANDIDATE_BUNDLES=()
+while IFS= read -r line; do
+  case "$line" in
+    *"Runner ("*) ;;
+    *) continue ;;
+  esac
+  pid=''
+  read -r pid _rest <<< "$line"
+  case "$pid" in
+    ''|*[!0-9]*) continue ;;
+  esac
+  after="${line##*Runner (}"
+  bundle="${after%%)*}"
+  [ -n "$bundle" ] || continue
+  if [ -z "${BUNDLE_PID[$bundle]:-}" ]; then
+    BUNDLE_PID["$bundle"]="$pid"
+    CANDIDATE_BUNDLES+=("$bundle")
+  fi
+done <<< "$PS_OUTPUT"
+
+GUEST_PID=''
+if [ -n "$BUNDLE_ID" ]; then
+  BUNDLE="$BUNDLE_ID"
+  # Use the discovered guest pid when available; the poll filter falls
+  # back to any Runner[ pid when it is not (logs are bundle-scoped).
+  GUEST_PID="${BUNDLE_PID[$BUNDLE]:-}"
+else
+  if [ "${#CANDIDATE_BUNDLES[@]}" -eq 0 ]; then
+    printf '[simbox-flutter-logs] ERROR: No running Runner app found on device %s.\n' "$DEVICE" >&2
+    printf 'Launch the app first (e.g. simbox-flutter-debug), then re-run simbox-flutter-logs.\n' >&2
+    exit 1
+  fi
+  if [ "${#CANDIDATE_BUNDLES[@]}" -gt 1 ]; then
+    printf '[simbox-flutter-logs] ERROR: Multiple running Runner apps found on device %s; pass --bundle-id to choose one:\n' "$DEVICE" >&2
+    for bundle in "${CANDIDATE_BUNDLES[@]}"; do
+      printf '  %s (guest pid %s)\n' "$bundle" "${BUNDLE_PID[$bundle]}" >&2
+    done
+    printf 'Re-run with: simbox-flutter-logs --device %s --bundle-id <id>\n' "$DEVICE" >&2
+    exit 2
+  fi
+  BUNDLE="${CANDIDATE_BUNDLES[0]}"
+  GUEST_PID="${BUNDLE_PID[$BUNDLE]:-}"
+fi
+
+USE_COLOR=0
+if [ -t 1 ] && [ -z "${NO_COLOR+x}" ]; then
+  USE_COLOR=1
+fi
+
+POLL_FILE="$(mktemp)" || simbox_flutter_die 'Could not create a temporary file'
+STATE_FILE="$(mktemp)" || simbox_flutter_die 'Could not create a temporary file'
+SEGMENT_FILE="$(mktemp)" || simbox_flutter_die 'Could not create a temporary file'
+cleanup_tmp() {
+  rm -f "$POLL_FILE" "$STATE_FILE" "$SEGMENT_FILE"
+}
+trap cleanup_tmp EXIT
+trap 'exit 0' INT TERM
+
+payload_is_error() {
+  local payload="$1" lower
+  case "$payload" in
+    "[ERROR:"*|"[FATAL:"*|"EXCEPTION CAUGHT"*|*FlutterError*) return 0 ;;
+  esac
+  lower="$(printf '%s' "$payload" | tr '[:upper:]' '[:lower:]')"
+  case "$lower" in
+    *error*|*exception*|*crash*) return 0 ;;
+  esac
+  return 1
+}
+
+print_payload() {
+  local payload="$1"
+  if [ "$USE_COLOR" -eq 1 ] && payload_is_error "$payload"; then
+    printf '\033[31m%s\033[0m\n' "$payload"
+  else
+    printf '%s\n' "$payload"
+  fi
+}
+
+poll_once() {
+  local last='' start=1 n='' raw='' payload=''
+
+  if [ "$RAW" -eq 1 ]; then
+    timeout 20 "$X86SIM_APPIMAGE" x86sim --phone "$DEVICE" logs "$BUNDLE" \
+      --lines "$LINES" --translator 0 >"$POLL_FILE" 2>/dev/null || true
+  elif [ -n "$GUEST_PID" ]; then
+    timeout 20 "$X86SIM_APPIMAGE" x86sim --phone "$DEVICE" logs "$BUNDLE" \
+      --lines "$LINES" --translator 0 2>/dev/null \
+      | awk -v pid="$GUEST_PID" 'index($0, "Runner[" pid ":") && index($0, "(Flutter) ") { print }' \
+      >"$POLL_FILE" || true
+  else
+    timeout 20 "$X86SIM_APPIMAGE" x86sim --phone "$DEVICE" logs "$BUNDLE" \
+      --lines "$LINES" --translator 0 2>/dev/null \
+      | awk 'index($0, "Runner[") && index($0, "(Flutter) ") { print }' \
+      >"$POLL_FILE" || true
+  fi
+  [ -s "$POLL_FILE" ] || return 0
+
+  # Dedupe like mirror_oslog_lines in adapter/run_debug.sh: resume after
+  # the last line seen last poll; if it is gone, emit the whole poll.
+  last="$(cat "$STATE_FILE" 2>/dev/null || true)"
+  start=1
+  if [ -n "$last" ]; then
+    n="$(grep -Fnx -m1 -- "$last" "$POLL_FILE" 2>/dev/null | cut -d: -f1 || true)"
+    case "$n" in
+      ''|*[!0-9]*) ;;
+      *) start=$((n + 1)) ;;
+    esac
+  fi
+  tail -n +"$start" "$POLL_FILE" >"$SEGMENT_FILE" || true
+
+  while IFS= read -r raw || [ -n "$raw" ]; do
+    if [ "$RAW" -eq 1 ]; then
+      printf '%s\n' "$raw"
+      continue
+    fi
+    payload="${raw#*(Flutter) }"
+    if [ "$ERRORS_ONLY" -eq 1 ]; then
+      if payload_is_error "$payload"; then
+        print_payload "$payload"
+      fi
+      continue
+    fi
+    case "$payload" in
+      "flutter: The Dart VM service is listening on "*) ;;
+      "flutter: "*|"[ERROR:"*|"[FATAL:"*|"EXCEPTION CAUGHT"*|*FlutterError*)
+        print_payload "$payload"
+        ;;
+    esac
+  done <"$SEGMENT_FILE"
+
+  tail -n 1 "$POLL_FILE" >"$STATE_FILE" || true
+}
+
+START_TS="$(date +%s)"
+DEADLINE_TS=''
+if [ "$TIMEOUT_SET" -eq 1 ]; then
+  DEADLINE_TS=$((START_TS + TIMEOUT))
+fi
+
+while :; do
+  poll_once
+  [ "$FOLLOW" -eq 1 ] || break
+  if [ "$TIMEOUT_SET" -eq 1 ]; then
+    NOW_TS="$(date +%s)"
+    REMAINING=$((DEADLINE_TS - NOW_TS))
+    [ "$REMAINING" -gt 0 ] || break
+    SLEEP_FOR="$(awk -v i="$INTERVAL" -v r="$REMAINING" 'BEGIN { print (i < r ? i : r) }')"
+    sleep "$SLEEP_FOR" || true
+  else
+    sleep "$INTERVAL" || true
+  fi
+done
+
+exit 0

@@ -28,14 +28,24 @@ export FLUTTER
 usage() {
   cat <<'EOF'
 Usage:
-  simbox-flutter-debug [--device NAME] [PROJECT_DIR] [-- FLUTTER_RUN_ARGS...]
+  simbox-flutter-debug [--debug|--profile|--release] [--device NAME] [PROJECT_DIR] [-- FLUTTER_RUN_ARGS...]
   simbox-flutter-debug --list-devices
   simbox-flutter-debug --doctor
   simbox-flutter-debug --help
 
+Options:
+  --debug                 Debug build (default)
+  --profile               Profile build
+  --release               Release build
+  --device NAME           x86sim device to run on
+  --list-devices          List detected x86sim devices and exit
+  --doctor                Run simbox-flutter-doctor and exit
+
 Examples:
   simbox-flutter-debug
   simbox-flutter-debug ~/work/my_app
+  simbox-flutter-debug --profile ~/work/my_app
+  simbox-flutter-debug --release ~/work/my_app
   simbox-flutter-debug --device iphone18max ~/work/my_app
   FLUTTER_X86SIM_DEVICE=iphone13 simbox-flutter-debug ~/work/my_app
   simbox-flutter-debug --list-devices
@@ -180,7 +190,20 @@ PROJECT_DIR=''
 EXPLICIT_DEVICE=''
 LIST_ONLY=0
 DOCTOR_ONLY=0
+MODE='debug'
+MODE_LIST=()
 FLUTTER_RUN_ARGS=()
+
+# Record a build-mode flag (--debug/--profile/--release), keeping each
+# distinct mode once so conflicting combinations can be rejected below.
+record_mode() {
+  local seen
+  MODE="$1"
+  for seen in "${MODE_LIST[@]}"; do
+    [ "$seen" = "$1" ] && return 0
+  done
+  MODE_LIST+=("$1")
+}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -191,6 +214,18 @@ while [ "$#" -gt 0 ]; do
       ;;
     --device=*)
       EXPLICIT_DEVICE="${1#--device=}"
+      shift
+      ;;
+    --debug)
+      record_mode debug
+      shift
+      ;;
+    --profile)
+      record_mode profile
+      shift
+      ;;
+    --release)
+      record_mode release
       shift
       ;;
     --list-devices)
@@ -220,6 +255,12 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+# Reject conflicting build modes before any device/Flutter work.
+if [ "${#MODE_LIST[@]}" -gt 1 ]; then
+  printf '[simbox-flutter-debug] ERROR: Conflicting build modes given (%s); pass only one of --debug, --profile, or --release.\n' "${MODE_LIST[*]}" >&2
+  exit 2
+fi
 
 if [ "$LIST_ONLY" -eq 1 ]; then
   print_devices "${EXPLICIT_DEVICE:-${FLUTTER_X86SIM_DEVICE:-}}"
@@ -258,4 +299,4 @@ printf '[simbox-flutter-debug] Project: %s\n' "$PROJECT_DIR"
 # Flutter invokes the installed custom-device hooks. This is IDE-independent:
 # RSCode/VS Code use the generated Flutter custom devices, while the terminal
 # uses the same registered device directly.
-exec "$FLUTTER" run --device-timeout=60 -d "$DEVICE" "${FLUTTER_RUN_ARGS[@]}"
+exec "$FLUTTER" run --device-timeout=60 --$MODE -d "$DEVICE" "${FLUTTER_RUN_ARGS[@]}"

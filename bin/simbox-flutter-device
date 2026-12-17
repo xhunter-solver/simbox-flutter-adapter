@@ -1,0 +1,487 @@
+#!/usr/bin/env bash
+# simbox-flutter-device: manage x86sim devices through simbox and keep the
+# Flutter custom-device registry (custom_devices.json) in sync.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  simbox-flutter-device list
+  simbox-flutter-device create --model MODEL [--preset P] [--gpu G] NAME [-- EXTRA...]
+  simbox-flutter-device create --preset P [--gpu G] NAME [-- EXTRA...]
+  simbox-flutter-device boot NAME [--timeout S] [--gpu G] [--no-wait-home] [-- EXTRA...]
+  simbox-flutter-device stop NAME [-- EXTRA...]
+  simbox-flutter-device open [NAME]
+  simbox-flutter-device delete NAME [--yes] [--stop]
+  simbox-flutter-device refresh
+  simbox-flutter-device path NAME
+  simbox-flutter-device --help
+
+Commands:
+  list                 List devices (name, model, OS, state, home,
+                       responsive, path).
+  create               Create a device with `simbox native create`, then
+                       refresh the Flutter custom-device registry.
+                       --model is required unless --preset is given.
+                       NAME is required. Args after -- are passed through.
+  boot                 Boot a device with `simbox native boot`.
+                       --timeout/--gpu are only passed when given.
+                       Args after -- are passed through.
+  stop                 Stop a device with `simbox native stop`.
+                       Args after -- are passed through.
+  open                 Open a device (or the hub) with `simbox native open`.
+  delete               Delete a device with `simbox native delete`, then
+                       refresh the registry. Without --yes an interactive
+                       confirmation on /dev/tty is required. Deleting a
+                       running device additionally requires --stop.
+  refresh              Re-register detected devices in
+                       custom_devices.json.
+  path NAME            Print the device's on-disk path.
+
+Environment:
+  SIMBOX_FLUTTER_ADAPTER_DIR, SIMBOX, X86SIM_APPIMAGE, FLUTTER_HOME and
+  FLUTTER override install paths (see adapter/command-common.sh).
+EOF
+}
+
+# --help must work even when simbox/flutter are missing, so handle it
+# before sourcing the shared library.
+case "${1:-}" in
+  --help|-h)
+    usage
+    exit 0
+    ;;
+esac
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd || printf '%s' "$(dirname "$0")")"
+
+# Source command-common.sh: explicit adapter dir, then the default
+# installed location, then the repo-relative adapter/ next to bin/.
+COMMON_CANDIDATES=()
+if [ -n "${SIMBOX_FLUTTER_ADAPTER_DIR:-}" ]; then
+  COMMON_CANDIDATES+=("$SIMBOX_FLUTTER_ADAPTER_DIR/command-common.sh")
+fi
+COMMON_CANDIDATES+=("$HOME/.local/share/flutter-x86sim-adapter/command-common.sh")
+COMMON_CANDIDATES+=("$SCRIPT_DIR/../adapter/command-common.sh")
+
+COMMON_FOUND=0
+for candidate in "${COMMON_CANDIDATES[@]}"; do
+  if [ -f "$candidate" ]; then
+    # shellcheck disable=SC1090
+    . "$candidate"
+    COMMON_FOUND=1
+    break
+  fi
+done
+if [ "$COMMON_FOUND" -ne 1 ]; then
+  printf '[simbox-flutter] ERROR: command-common.sh not found (tried: %s). Run ./install.sh first.\n' "${COMMON_CANDIDATES[*]}" >&2
+  exit 1
+fi
+
+die() {
+  simbox_flutter_die "$*"
+}
+
+require_simbox() {
+  if [ -n "${SIMBOX:-}" ] && [ -x "$SIMBOX" ]; then
+    return 0
+  fi
+  if [ -n "${SIMBOX:-}" ] && command -v "$SIMBOX" >/dev/null 2>&1; then
+    SIMBOX="$(command -v "$SIMBOX")"
+    export SIMBOX
+    return 0
+  fi
+  die "simbox executable not found: ${SIMBOX:-} (set SIMBOX to override)"
+}
+
+device_has_tty() {
+  if [ -t 0 ]; then
+    return 0
+  fi
+  ( exec 3</dev/tty ) 2>/dev/null
+}
+
+# Print the TSV row for NAME, or nothing when not found / unavailable.
+device_row() {
+  local wanted="${1:-}"
+  local rows name model os state home responsive path
+  rows="$(simbox_flutter_list_device_rows)"
+  [ -n "$rows" ] || return 0
+  while IFS=$'\t' read -r name model os state home responsive path; do
+    if [ "$name" = "$wanted" ]; then
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$model" "$os" "$state" "$home" "$responsive" "$path"
+      return 0
+    fi
+  done <<< "$rows"
+  return 0
+}
+
+# Verify NAME exists when device rows are available. When rows are empty
+# (x86sim unavailable) verification is skipped and simbox reports errors.
+verify_device() {
+  local name="${1:-}"
+  local rows
+  rows="$(simbox_flutter_list_device_rows)"
+  if [ -z "$rows" ]; then
+    return 0
+  fi
+  if ! simbox_flutter_device_exists "$name"; then
+    printf '[simbox-flutter] ERROR: Device not found: %s\n\n' "$name" >&2
+    simbox_flutter_print_devices >&2 || true
+    exit 1
+  fi
+}
+
+# Resolve the refresh script: installed copy first, else the repo copy
+# next to bin/. Sets REFRESH_SCRIPT and REFRESH_ADAPTER_DIR.
+resolve_refresh() {
+  REFRESH_SCRIPT=''
+  REFRESH_ADAPTER_DIR=''
+  if [ -n "${ADAPTER_DIR:-}" ] && [ -f "$ADAPTER_DIR/refresh-registry.sh" ]; then
+    REFRESH_SCRIPT="$ADAPTER_DIR/refresh-registry.sh"
+    REFRESH_ADAPTER_DIR="$ADAPTER_DIR"
+    return 0
+  fi
+  local candidate="$SCRIPT_DIR/../adapter/refresh-registry.sh"
+  if [ -f "$candidate" ]; then
+    REFRESH_SCRIPT="$candidate"
+    REFRESH_ADAPTER_DIR="$(cd "$(dirname "$candidate")" && pwd)"
+    return 0
+  fi
+  return 1
+}
+
+run_refresh() {
+  if ! resolve_refresh; then
+    die 'refresh-registry.sh not found; run ./install.sh first'
+  fi
+  ADAPTER_DIR="$REFRESH_ADAPTER_DIR" "$REFRESH_SCRIPT"
+}
+
+cmd_list() {
+  local rows name model os state home responsive path
+  rows="$(simbox_flutter_list_device_rows)"
+  if [ -z "$rows" ]; then
+    printf '[simbox-flutter] ERROR: No x86sim iOS devices detected.\n' >&2
+    exit 1
+  fi
+  printf '%-24s %-24s %-12s %-12s %-6s %-11s %s\n' 'NAME' 'MODEL' 'OS' 'STATE' 'HOME' 'RESPONSIVE' 'PATH'
+  while IFS=$'\t' read -r name model os state home responsive path; do
+    [ -n "$name" ] || continue
+    printf '%-24s %-24s %-12s %-12s %-6s %-11s %s\n' "$name" "$model" "$os" "$state" "$home" "$responsive" "$path"
+  done <<< "$rows"
+}
+
+cmd_create() {
+  local model='' preset='' gpu='' name=''
+  local -a extra=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --model)
+        [ "$#" -ge 2 ] || die '--model requires a value'
+        model="$2"; shift 2 ;;
+      --model=*)
+        model="${1#--model=}"; shift ;;
+      --preset)
+        [ "$#" -ge 2 ] || die '--preset requires a value'
+        preset="$2"; shift 2 ;;
+      --preset=*)
+        preset="${1#--preset=}"; shift ;;
+      --gpu)
+        [ "$#" -ge 2 ] || die '--gpu requires a value'
+        gpu="$2"; shift 2 ;;
+      --gpu=*)
+        gpu="${1#--gpu=}"; shift ;;
+      --)
+        shift
+        extra+=("$@")
+        break ;;
+      --help|-h)
+        usage; exit 0 ;;
+      -*)
+        die "Unknown option for create: $1 (try --help)" ;;
+      *)
+        [ -z "$name" ] || die "Unexpected extra argument for create: $1"
+        name="$1"; shift ;;
+    esac
+  done
+
+  if [ -z "$model" ] && [ -z "$preset" ]; then
+    die '--model is required unless --preset is given'
+  fi
+  [ -n "$name" ] || die 'create requires a device NAME positional argument'
+  require_simbox
+
+  local -a args=(native create)
+  if [ -n "$model" ]; then args+=(--model "$model"); fi
+  if [ -n "$preset" ]; then args+=(--preset "$preset"); fi
+  if [ -n "$gpu" ]; then args+=(--gpu "$gpu"); fi
+  args+=("$name")
+  if [ "${#extra[@]}" -gt 0 ]; then args+=("${extra[@]}"); fi
+
+  printf '[simbox-flutter] Creating device: %s\n' "$name"
+  "$SIMBOX" "${args[@]}"
+
+  run_refresh
+  printf '[simbox-flutter] Device created and registered: %s\n' "$name"
+}
+
+cmd_boot() {
+  local name='' timeout_s='' gpu=''
+  local no_wait_home=0
+  local -a extra=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --timeout)
+        [ "$#" -ge 2 ] || die '--timeout requires seconds'
+        timeout_s="$2"; shift 2 ;;
+      --timeout=*)
+        timeout_s="${1#--timeout=}"; shift ;;
+      --gpu)
+        [ "$#" -ge 2 ] || die '--gpu requires a value'
+        gpu="$2"; shift 2 ;;
+      --gpu=*)
+        gpu="${1#--gpu=}"; shift ;;
+      --no-wait-home)
+        no_wait_home=1; shift ;;
+      --)
+        shift
+        extra+=("$@")
+        break ;;
+      --help|-h)
+        usage; exit 0 ;;
+      -*)
+        die "Unknown option for boot: $1 (try --help)" ;;
+      *)
+        [ -z "$name" ] || die "Unexpected extra argument for boot: $1"
+        name="$1"; shift ;;
+    esac
+  done
+
+  [ -n "$name" ] || die 'boot requires a device NAME'
+  verify_device "$name"
+  require_simbox
+
+  local -a args=(native boot)
+  if [ -n "$timeout_s" ]; then args+=(--timeout "$timeout_s"); fi
+  if [ -n "$gpu" ]; then args+=(--gpu "$gpu"); fi
+  if [ "$no_wait_home" -eq 1 ]; then args+=(--no-wait-home); fi
+  args+=("$name")
+  if [ "${#extra[@]}" -gt 0 ]; then args+=("${extra[@]}"); fi
+
+  printf '[simbox-flutter] Booting device: %s\n' "$name"
+  "$SIMBOX" "${args[@]}"
+}
+
+cmd_stop() {
+  local name=''
+  local -a extra=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --)
+        shift
+        extra+=("$@")
+        break ;;
+      --help|-h)
+        usage; exit 0 ;;
+      -*)
+        die "Unknown option for stop: $1 (try --help)" ;;
+      *)
+        [ -z "$name" ] || die "Unexpected extra argument for stop: $1"
+        name="$1"; shift ;;
+    esac
+  done
+
+  [ -n "$name" ] || die 'stop requires a device NAME'
+  verify_device "$name"
+  require_simbox
+
+  local -a args=(native stop "$name")
+  if [ "${#extra[@]}" -gt 0 ]; then args+=("${extra[@]}"); fi
+
+  printf '[simbox-flutter] Stopping device: %s\n' "$name"
+  "$SIMBOX" "${args[@]}"
+}
+
+cmd_open() {
+  local name=''
+  local -a extra=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --)
+        shift
+        extra+=("$@")
+        break ;;
+      --help|-h)
+        usage; exit 0 ;;
+      -*)
+        die "Unknown option for open: $1 (try --help)" ;;
+      *)
+        [ -z "$name" ] || die "Unexpected extra argument for open: $1"
+        name="$1"; shift ;;
+    esac
+  done
+
+  if [ -n "$name" ]; then
+    verify_device "$name"
+  fi
+  require_simbox
+
+  local -a args=(native open)
+  if [ -n "$name" ]; then args+=("$name"); fi
+  if [ "${#extra[@]}" -gt 0 ]; then args+=("${extra[@]}"); fi
+
+  "$SIMBOX" "${args[@]}"
+}
+
+cmd_delete() {
+  local name='' yes=0 stop_first=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --yes|--force|-y)
+        yes=1; shift ;;
+      --stop)
+        stop_first=1; shift ;;
+      --)
+        shift
+        die "Unexpected argument for delete: ${1:-}" ;;
+      --help|-h)
+        usage; exit 0 ;;
+      -*)
+        die "Unknown option for delete: $1 (try --help)" ;;
+      *)
+        [ -z "$name" ] || die "Unexpected extra argument for delete: $1"
+        name="$1"; shift ;;
+    esac
+  done
+
+  [ -n "$name" ] || die 'delete requires a device NAME'
+  verify_device "$name"
+
+  local row='' r_name='' r_model='' r_os='' r_state='' r_home='' r_responsive='' r_path=''
+  row="$(device_row "$name")"
+  if [ -n "$row" ]; then
+    IFS=$'\t' read -r r_name r_model r_os r_state r_home r_responsive r_path <<< "$row"
+  fi
+
+  if [ "$r_state" = 'running' ] && [ "$stop_first" -ne 1 ]; then
+    printf '[simbox-flutter] ERROR: Device %s is running. Pass --stop to delete it, or stop it first with: simbox-flutter-device stop %s\n' "$name" "$name" >&2
+    exit 2
+  fi
+
+  if [ "$yes" -ne 1 ]; then
+    if ! device_has_tty; then
+      printf '[simbox-flutter] ERROR: Refusing to delete %s without confirmation in a non-interactive shell. Re-run with --yes to skip the prompt.\n' "$name" >&2
+      exit 2
+    fi
+    {
+      printf 'Delete x86sim device?\n'
+      printf '  NAME:  %s\n' "$name"
+      printf '  MODEL: %s\n' "${r_model:-}"
+      printf '  STATE: %s\n' "${r_state:-unknown}"
+      printf '  PATH:  %s\n' "${r_path:-}"
+      printf "Type 'yes' or the device name '%s' to confirm deletion: " "$name"
+    } > /dev/tty
+    local reply=''
+    if ! read -r reply < /dev/tty; then
+      printf '\n[simbox-flutter] ERROR: No confirmation received; device not deleted.\n' >&2
+      exit 1
+    fi
+    if [ "$reply" != 'yes' ] && [ "$reply" != 'Yes' ] && [ "$reply" != 'YES' ] && [ "$reply" != 'y' ] && [ "$reply" != 'Y' ] && [ "$reply" != "$name" ]; then
+      printf '[simbox-flutter] ERROR: Confirmation not given; device not deleted.\n' >&2
+      exit 1
+    fi
+  fi
+
+  require_simbox
+
+  local -a args=(native delete)
+  if [ "$stop_first" -eq 1 ]; then args+=(--stop); fi
+  args+=("$name")
+
+  printf '[simbox-flutter] Deleting device: %s\n' "$name"
+  "$SIMBOX" "${args[@]}"
+
+  run_refresh
+  printf '[simbox-flutter] Device deleted and registry refreshed: %s\n' "$name"
+}
+
+cmd_refresh() {
+  if ! resolve_refresh; then
+    printf '[simbox-flutter] ERROR: refresh-registry.sh not found; run ./install.sh first\n' >&2
+    exit 1
+  fi
+  local rc=0
+  ADAPTER_DIR="$REFRESH_ADAPTER_DIR" "$REFRESH_SCRIPT" || rc=$?
+  exit "$rc"
+}
+
+cmd_path() {
+  case "${1:-}" in
+    --help|-h) usage; exit 0 ;;
+  esac
+  local name="${1:-}"
+  if [ -n "${2:-}" ]; then
+    die "Unexpected extra argument for path: $2"
+  fi
+  [ -n "$name" ] || die 'path requires a device NAME'
+
+  local row='' r_path=''
+  row="$(device_row "$name")"
+  if [ -n "$row" ]; then
+    r_path="$(printf '%s' "$row" | cut -f7)"
+  fi
+  if [ -n "$r_path" ]; then
+    printf '%s\n' "$r_path"
+    return 0
+  fi
+
+  local default_path="$HOME/.local/share/x86sim/var/device-a64-$name"
+  if [ -e "$default_path" ]; then
+    printf '%s\n' "$default_path"
+    return 0
+  fi
+
+  # No path from rows and no default directory: report like other commands.
+  verify_device "$name"
+  printf '[simbox-flutter] ERROR: No on-disk path found for device: %s\n' "$name" >&2
+  exit 1
+}
+
+[ "$#" -ge 1 ] || { usage >&2; exit 2; }
+COMMAND="$1"
+shift
+
+case "$COMMAND" in
+  list)
+    case "${1:-}" in
+      --help|-h) usage; exit 0 ;;
+      '') ;;
+      *) die "Unknown argument for list: $1" ;;
+    esac
+    cmd_list
+    ;;
+  create) cmd_create "$@" ;;
+  boot) cmd_boot "$@" ;;
+  stop) cmd_stop "$@" ;;
+  open) cmd_open "$@" ;;
+  delete) cmd_delete "$@" ;;
+  refresh)
+    case "${1:-}" in
+      --help|-h) usage; exit 0 ;;
+      '') ;;
+      *) die "Unknown argument for refresh: $1" ;;
+    esac
+    cmd_refresh
+    ;;
+  path) cmd_path "$@" ;;
+  --help|-h)
+    usage
+    exit 0
+    ;;
+  *)
+    printf '[simbox-flutter] ERROR: Unknown subcommand: %s\n' "$COMMAND" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

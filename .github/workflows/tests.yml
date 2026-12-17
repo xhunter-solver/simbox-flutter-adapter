@@ -15,12 +15,15 @@ jobs:
 
       - name: Check shell syntax
         run: |
-          bash -n install.sh uninstall.sh \
-            bin/simbox-flutter-debug bin/simbox-flutter-doctor \
-            bin/simbox-flutter-build-ipa adapter/*.sh
+          bash -n install.sh uninstall.sh bin/simbox-flutter-* adapter/*.sh
 
       - name: Check CLI help
         run: |
           ./install.sh --help
           ./bin/simbox-flutter-debug --help
           ./bin/simbox-flutter-build-ipa --help
+          ./bin/simbox-flutter-device --help
+          ./bin/simbox-flutter-build-simulator --help
+          ./bin/simbox-flutter-install-ipa --help
+          ./bin/simbox-flutter-logs --help
+          ./bin/simbox-flutter-test --help
