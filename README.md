@@ -1,325 +1,309 @@
 # simbox-flutter-adapter
 
-[![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Flutter](https://img.shields.io/badge/Flutter-3.16%2B-blue.svg)](https://flutter.dev)
-[![Platform](https://img.shields.io/badge/Linux-x64-449AF7.svg)](https://linux.org)
-[![Version](https://img.shields.io/github/v/anshpay/simbox-flutter-adapter)](https://github.com/anshpay/simbox-flutter-adapter)
+[![Platform](https://img.shields.io/badge/Linux-x86__64-449AF7.svg)](https://www.kernel.org/)
+[![iOS Simulator](https://img.shields.io/badge/iOS%20Simulator-x86sim-black.svg)](https://github.com/anshpay/simbox)
 
-## 🚀 One-Command Flutter iOS Debug on Linux
+One-command Flutter iOS debugging on Linux with the x86sim simulator.
 
-Auto-detect and launch Flutter apps on x86sim iOS simulators with a single command. No project configuration required. Works with RSCode and any Flutter IDE.
+This is a **global adapter**, not a Flutter pub plugin. It installs once for your Linux user account, detects the x86sim iOS devices available on the machine, registers them with Flutter, and then lets you run **any Flutter project** from the terminal or from any IDE that understands Flutter custom devices.
 
-[**Quick Start**](#quick-start) •
-[**Features**](#features) •
-[**Usage**](#usage) •
-[**Device Detection**](#device-detection) •
-**Related Projects** •
-[**License**](#license)
+No `pubspec.yaml` or `pubspec.lock` belongs to this adapter repository, and no dependency is added to your Flutter projects.
 
----
+## About
 
-## ✨ Premium Features
+Flutter does not normally provide an iOS simulator workflow on Linux. This adapter bridges that gap using Flutter's supported custom-device mechanism:
 
-### 🎯 One-Command Operation
+- discovers installed x86sim iOS simulators;
+- registers **each detected device separately** with Flutter;
+- builds the iOS simulator `Runner.app` for the selected Flutter project;
+- installs and launches it through simbox/x86sim;
+- finds the Dart VM service URL in the iOS `os_log`;
+- mirrors Dart `print`, `debugPrint`, and Flutter error output as `flutter: ...` lines for the terminal and Debug Console; and
+- keeps the session alive correctly when the x86sim launch wrapper exits before the guest app does.
+
+The adapter was developed and verified with an iPhone 18 Pro Max simulator running iOS 27.2. Device names are discovered at install/selection time rather than hard-coded as the only supported model.
+
+## Highlights
+
+| Feature | Description |
+|---|---|
+| One global command | `simbox-flutter-debug` runs a project on the selected simulator |
+| No default device | Uses an explicit selection, environment variable, interactive choice, or the sole detected device |
+| All detected devices | The installer registers every x86sim device it finds |
+| IDE-independent | Works from a terminal and with IDEs that use Flutter custom devices |
+| Project-independent | Works with any Flutter project; project files are not modified |
+| Debug output | Dart prints and errors are mirrored from `os_log` to stdout/Debug Console |
+| Doctor command | `simbox-flutter-doctor` checks Flutter, x86sim, hooks, config, and devices |
+| Easy refresh | Re-run `./install.sh` after creating another simulator |
+
+## Requirements
+
+- Linux x86_64
+- Flutter SDK available as `flutter` on `PATH`, or installed at `~/flutter`
+- Python 3
+- simbox and an x86sim iOS simulator/AppImage already installed
+- Bash and standard Linux utilities such as `timeout`, `flock`, and `pgrep`
+
+The adapter does not install Flutter, simbox, Xcode artifacts, or simulator runtimes. Those prerequisites remain managed by your existing setup.
+
+## Quick start
+
+### 1. Install the adapter globally
+
 ```bash
-simbox-flutter-debug                                    # Auto-detect device
-simbox-flutter-debug /path/to/project                   # Specific project
-FLUTTER_X86SIM_DEVICE=iphone13 simbox-flutter-debug     # Override device
-```
-
-### 🤖 Auto-Device Detection
-- Auto-discovers running x86sim iOS simulators
-- Falls back to common names (iphone18max, iphone13, ipad12)
-- Shows available devices if multiple detected
-- No manual config needed
-
-### 📱 Universal Project Support
-- Works with **any** Flutter project
-- Works with **any** Flutter IDE (RSCode, VS Code, Android Studio, etc.)
-- Works with or without `pubspec.yaml` in the directory
-
-### 🔧 Zero Setup
-- Auto-exports `APPIMAGE_EXTRACT_AND_RUN=1` (FUSE workaround)
-- Auto-exports `LD_LIBRARY_PATH` for QEMU
-- Auto-exports `FLUTTER` path
-- No manual environment setup
-
-### 📊 Debug Console Output
-Flutter prints/errors automatically appear in the Debug Console:
-```
-com.example.flutterApplication1: 4748
-The Dart VM service is listening on http://127.0.0.1:43723/434FUyPb4l4=/
-```
-
-### 🛠️ Included Components
-- `simbox-flutter-debug` - Global one-command script
-- `run_debug.sh` - Build/install/launch/os_log mirroring hook
-- `common.sh` - Shared environment (qemu, FUSE workaround)
-- `ping.sh` - Device availability check
-- `managedapp_watchdog.sh` - Memory leak protection
-
----
-
-## 🚀 Quick Start
-
-### 1. Install the Command
-```bash
-# The script is globally installed at /home/mo/.local/bin/simbox-flutter-debug
-# Or copy it to your ~/bin or /usr/local/bin
-chmod +x /home/mo/.local/bin/simbox-flutter-debug
-```
-
-### 2. Ensure a Simulator is Running
-```bash
-# The adapter auto-detects, but make sure a simulator is running:
-x86sim --phone iphone18max launch --console com.example.flutterApplication1
-# Or just let simbox-flutter-debug auto-detect it
-```
-
-### 2. Run the One-Command
-```bash
-# From any directory - auto-detects device and project
-simbox-flutter-debug
-
-# Or specify a project path
-simbox-flutter-debug /run/media/mo/New\ Volume/pr/flutter_application_1
-
-# Override device explicitly
-FLUTTER_X86SIM_DEVICE=iphone13 simbox-flutter-debug /path/project
-```
-
-### 3. Watch the Debug Console
-Flutter output streams to stdout:
-```
-com.example.flutterApplication1: 4748
-The Dart VM service is listening on http://127.0.0.1:43723/434FUyPb4l4=/
-```
-
-### 4. Use Hot Reload/Restart
-Within the running session:
-- `r` - Hot reload (~1.6-2.0s)
-- `R` - Hot restart (~8.3s)
-- Breakpoints at `main.dart:66` work (counter 0→1)
-
----
-
-## 📦 Installation
-
-### Option A: Use Pre-Installed (Recommended)
-The adapter is already installed globally:
-```bash
-# Available at:
-/home/mo/.local/bin/simbox-flutter-debug
-
-# Or add to your PATH:
-export PATH="/home/mo/.local/bin:$PATH"
-```
-
-### Option B: From Source
-```bash
-git clone https://github.com/anshpay/simbox-flutter-adapter.git
+git clone <this-repository-url> simbox-flutter-adapter
 cd simbox-flutter-adapter
-# The script is in /home/mo/.local/bin/simbox-flutter-debug
-# Or run directly: bash /home/mo/simbox-flutter-adapter/scripts/debug.sh
+./install.sh
 ```
 
----
+The installer:
 
-## 📦 Repository Structure
+1. copies the hooks to `~/.local/share/flutter-x86sim-adapter`;
+2. installs `simbox-flutter-debug` and `simbox-flutter-doctor` in `~/.local/bin`;
+3. detects installed x86sim devices; and
+4. writes one Flutter custom-device entry per detected simulator to `~/.config/flutter/custom_devices.json`.
 
+An existing Flutter config is backed up before it is updated. Non-adapter custom-device entries are preserved.
+
+### 2. Verify the installation
+
+```bash
+simbox-flutter-doctor
+simbox-flutter-debug --list-devices
+flutter devices
 ```
+
+If `~/.local/bin` is not on your `PATH`, the installer prints a warning. Add it with:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+### 3. Run a Flutter project
+
+From the project directory:
+
+```bash
+simbox-flutter-debug
+```
+
+From anywhere else, pass the project path:
+
+```bash
+simbox-flutter-debug ~/work/my_flutter_app
+```
+
+The terminal command delegates to `flutter run` using the globally registered custom device, so normal Flutter terminal controls—including hot reload and hot restart—remain available.
+
+## Device selection
+
+There is deliberately **no model-specific default**.
+
+Selection priority is:
+
+1. `--device NAME`;
+2. `FLUTTER_X86SIM_DEVICE`;
+3. an interactive choice when multiple devices exist and the command runs in a terminal;
+4. the only detected device, when exactly one exists.
+
+List every detected simulator:
+
+```bash
+simbox-flutter-debug --list-devices
+```
+
+Choose one explicitly:
+
+```bash
+simbox-flutter-debug --device iphone18max ~/work/my_flutter_app
+```
+
+Or through the environment:
+
+```bash
+FLUTTER_X86SIM_DEVICE=iphone13 simbox-flutter-debug ~/work/my_flutter_app
+```
+
+When several devices exist and no choice is supplied in a non-interactive shell, the command lists them and exits with instructions instead of guessing.
+
+> After creating a new x86sim device, run `./install.sh` again so Flutter and your IDE can see the new device entry.
+
+## Use from an IDE
+
+After installation, restart the IDE or reload the Flutter device list. Every detected x86sim simulator appears as a separate Flutter custom device with its model and iOS version in the label.
+
+Select the simulator you want in the IDE and start debugging normally. The IDE does not need this repository as a pub dependency, and your project's `pubspec.yaml` does not need to change.
+
+The same globally registered devices are used by:
+
+- RSCode;
+- VS Code with Flutter/Dart extensions;
+- other IDEs that delegate device discovery and launch to the Flutter tool; and
+- the plain terminal through `simbox-flutter-debug`.
+
+## How it works
+
+```text
+Flutter / IDE
+    |
+    | selects a registered x86sim device
+    v
+Flutter custom-device hooks
+    |-- ping.sh        reports whether the selected simulator is ready
+    |-- post_build.sh  builds build/ios-linux-sim/Runner.app
+    |-- install.sh     installs the app with simbox
+    '-- run_debug.sh   launches it and bridges runtime output
+                         |
+                         |-- finds the Dart VM service in os_log
+                         '-- forwards flutter: ... lines to stdout
+```
+
+Flutter's iOS engine sends Dart output through `os_log` rather than the simulator console. The adapter therefore polls the selected app's logs, extracts the VM service URL for Flutter's log reader, and forwards messages such as:
+
+```text
+flutter: <your print output>
+flutter: <framework or error output>
+```
+
+Engine-only notices that would flood the Debug Console are filtered out.
+
+## Repository layout
+
+```text
 simbox-flutter-adapter/
-├── LICENSE           # MIT License
-├── README.md         # This file
-├── pubspec.yaml      # Flutter plugin package
-├── lib/
-│   ├── simbox_flutter_adapter.dart
-│   ├── custom_device.dart
-│   └── device_registry.dart
-├── assets/
-│   ├── custom_devices.json
-│   ├── run_debug.sh
-│   ├── common.sh
-│   ├── ping.sh
-│   ├── install.sh
-│   ├── uninstall.sh
-│   └── post_build.sh
-├── android/          # Android-specific wrappers
-├── web/              # Web build files
-├── test/             # Integration tests
-└── scripts/
-    └── simbox-flutter-debug  # Global one-command script
+├── LICENSE
+├── README.md
+├── install.sh                 # global installer and device registration
+├── uninstall.sh               # removes installed adapter files/config entries
+├── adapter/
+│   ├── common.sh              # paths, device detection, shared helpers
+│   ├── ping.sh                # Flutter device availability hook
+│   ├── post_build.sh          # Flutter postBuild hook
+│   ├── install.sh             # Flutter install hook
+│   ├── run_debug.sh           # launch, VM discovery, and log mirroring
+│   └── uninstall.sh           # Flutter uninstall hook
+└── bin/
+    ├── simbox-flutter-debug   # one-command terminal launcher
+    └── simbox-flutter-doctor  # installation and device checks
 ```
 
----
+There is intentionally no adapter `pubspec.yaml`, `pubspec.lock`, Android app folder, or web folder: this repository is a host-level simulator adapter, not a Dart package.
 
-## 🛠️ Usage Examples
+## Useful commands
 
-### Basic Usage (Auto-Detect)
 ```bash
+# Install or refresh device registration
+./install.sh
+
+# Check the complete setup
+simbox-flutter-doctor
+
+# Show all detected x86sim devices
+simbox-flutter-debug --list-devices
+
+# Run the current directory's Flutter project
 simbox-flutter-debug
+
+# Run a named project on a named device
+simbox-flutter-debug --device iphone18max /path/to/project
+
+# Pass extra arguments to flutter run
+simbox-flutter-debug --device iphone18max /path/to/project -- --verbose
+
+# Remove the globally installed adapter
+./uninstall.sh
 ```
 
-### With Explicit Project Path
+## Configuration overrides
+
+| Variable | Purpose |
+|---|---|
+| `FLUTTER_X86SIM_DEVICE` | Selects the simulator when `--device` is not used |
+| `FLUTTER` | Full path to the Flutter executable |
+| `FLUTTER_HOME` | Flutter SDK root used to locate `flutter` |
+| `SIMBOX_FLUTTER_ADAPTER_DIR` | Installed adapter-hook directory |
+| `SIMBOX` | Path to the simbox executable/wrapper |
+| `X86SIM_APPIMAGE` | Path to the x86sim AppImage |
+| `X86SIM_QEMU_DEPS` | Path containing the QEMU runtime libraries |
+| `FLUTTER_X86SIM_PROJECT` | Project root used by hooks launched outside the project |
+| `FLUTTER_X86SIM_STATE_DIR` | Adapter logs/state directory |
+
+## Troubleshooting
+
+### No devices are listed
+
+Create or boot a simulator with your existing simbox/x86sim setup, then run:
+
 ```bash
-simbox-flutter-debug /home/user/my_flutter_app
+./install.sh
+simbox-flutter-debug --list-devices
 ```
 
-### With Device Override
+### A newly created device does not appear in the IDE
+
+Flutter device entries are static configuration. Re-run `./install.sh` after creating a device, then reload the IDE's Flutter device list or restart the IDE.
+
+### Multiple devices exist
+
+Do not rely on a default. Select one:
+
 ```bash
-# Use specific device instead of auto-detection
-FLUTTER_X86SIM_DEVICE=iphone13 simbox-flutter-debug
-
-# Or via --device argument
-simbox-flutter-debug --device iphone13 /path/project
+simbox-flutter-debug --device <device-id> /path/to/project
 ```
 
-### From a Flutter Project Directory
+### `simbox-flutter-debug: command not found`
+
+Add the installation directory to `PATH`:
+
 ```bash
-cd /path/to/my_flutter_app
-simbox-flutter-debug
-# Or simply: just run it, it detects the current directory
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
----
+### Flutter or x86sim is not found
 
-## 🔧 How It Works
+Run:
 
-### The One-Command Flow
-
-```mermaid
-flowchart TD
-    A[Start simbox-flutter-debug] --> B[Auto-detect x86sim device]
-    B --> C{Device found?}
-    C -- No --> D[Error: No simulator running]
-    C -- Yes --> E[Verify device ready (ping.sh)]
-    E --> F[Build Flutter app (flutter build --simulator)]
-    F --> G[Install via simbox native install]
-    G --> H[Launch with x86sim --console]
-    H --> I[Mirror os_log to stdout]
-    I --> J[Debug Console shows Flutter prints]
-    J --> K[Hot reload/restart/breakpoints supported]
-    K --> K1[Managedapp watchdog prevents memory leak]
+```bash
+simbox-flutter-doctor
 ```
 
-### Component Details
+Set `FLUTTER`, `X86SIM_APPIMAGE`, or `SIMBOX` if your installation uses non-default paths.
 
-| Component | Purpose |
-|-----------|---------|
-| `simbox-flutter-debug` | Main entry point - parses args, detects device, orchestrates flow |
-| `run_debug.sh` | Builds, installs, launches, and mirrors os_log to stdout |
-| `common.sh` | Sets `APPIMAGE_EXTRACT_AND_RUN=1`, `LD_LIBRARY_PATH`, `DEVICE` |
-| `ping.sh` | Checks device availability - outputs "ready" or "not-ready" |
-| `managedapp_watchdog.sh` | Kills `xpcproxy_sim` when RSS > 200MB (prevents 3.7GB crash) |
+## GitHub About and topics
 
----
+Suggested repository description:
 
-## 📱 Device Detection Logic
+> One-command Flutter iOS debugging on Linux with x86sim — auto-detect simulators, run any project, and mirror Dart prints/errors to the terminal or Debug Console.
 
-### Auto-Detection Process
+Suggested GitHub topics:
 
-```mermaid
-graph TD
-    A[simbox-flutter-debug starts] --> B[Run x86sim check]
-    B --> C[Parse phone names from output]
-    C --> D{Devices found?}
-    D -- Yes --> E[Print available devices]
-    D -- No --> F[Try common names: iphone18max, iphone13, ipad12]
-    F --> G[Run ping.sh on each]
-    G --> G1{ping outputs "ready"?}
-    G1 -- Yes --> G1[Use that device]
-    G1 -- No --> F[Try next name]
+```text
+flutter
+ios
+linux
+debugging
+simulator
+x86sim
+custom-device
+rscode
+vscode
+cross-platform
+cli
+automation
+mobile-development
+ios-simulator
 ```
 
-### Device Priority
-1. `FLUTTER_X86SIM_DEVICE` environment variable (if set)
-2. Explicit `--device` argument
-3. Auto-detected first device from `x86sim check`
-4. Fallback: `iphone18max`
+This adapter registers iOS simulators; it does not register Android emulators/devices, so an `android` topic is intentionally omitted.
 
-### Supported Devices
-- `iphone18max` - iPhone 18 Pro Max (verified working)
-- `iphone13` - iPhone 13 series
-- `iphone12` - iPhone 12 series
-- `ipad12` - iPad 12 series
+## License
 
----
+MIT — see [LICENSE](LICENSE).
 
-## 🏷️ Related Tags
+## Acknowledgements
 
-For GitHub/GitLab discovery, add these tags to your repository:
-
-```
-#flutter
-#ios
-#linux
-#debugging
-#x86sim
-#rscode
-#simulator
-#mobile-development
-#cross-platform
-#open-source
-#flutter-plugin
-#cli-tool
-#automation
-#devops
-#linux-development
-#ios-simulator
-#fa-flutter
-#trending
-#github
-#best-practices
-```
-
-### Suggested Metadata (for pub.dev or GitHub)
-
-```yaml
-# If publishing to pub.dev:
-name: simbox_flutter_adapter
-description: One-command Flutter iOS debugging on Linux x86sim simulator
-repository: https://github.com/anshpay/simbox-flutter-adapter
-homepage: https://github.com/anshpay/simbox-flutter-adapter
-license: MIT
-version: 1.0.0
-
-# GitHub topics (add to repo):
-topics: [flutter, ios, linux, debugging, x86sim, rscode, simulator, cross-platform]
-
-# GitHub classifier (in repo):
-# Programming Language :: Dart
-# License :: MIT License
-# Operating System :: POSIX :: Linux
-# Development Status :: 5 - Production/Stable
-# Intended Audience :: Developers
-```
-
----
-
-## 🐛 Known Limitations
-
-- Requires x86sim iOS simulator to be running
-- Requires Flutter SDK at `~/flutter` (or adjust PATH)
-- Designed for Linux x86_64 platform
-- Requires `APPIMAGE_EXTRACT_AND_RUN=1` for FUSE/AppImage compatibility
-- Memory leak watchdog needed for extended sessions (prevents 3.7GB crash)
-
----
-
-## 🙏 Acknowledgments
-
-- **x86sim** - For iOS simulator on Linux
-- **RSCode** - For the debug adapter inspiration
-- **Flutter Team** - For the custom-device mechanism
-- **Community** - For testing and feedback
-
----
-
-## 📧 Contact
-
-- **GitHub**: [@anshpay/simbox-flutter-adapter](https://github.com/anshpay/simbox-flutter-adapter)
-- **Issue Tracker**: Use GitHub Issues
-- **Discussion**: [Git Discussions](https://github.com/anshpay/simbox-flutter-aditor/discussions)
-
----
-*Generated with ❤️ for the Flutter on Linux community*
+- The Flutter team for the custom-device mechanism.
+- The simbox/x86sim projects for making iOS simulator workflows available on Linux.
+- RSCode and other IDE communities for using Flutter's standard device/debug interfaces.

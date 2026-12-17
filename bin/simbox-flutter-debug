@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# simbox-flutter-debug: launch any Flutter project on any detected x86sim
+# iOS simulator with one global command. The device is selected explicitly,
+# from FLUTTER_X86SIM_DEVICE, interactively, or automatically when exactly
+# one x86sim device exists. There is no model-specific default.
+set -euo pipefail
+
+export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+
+ADAPTER_DIR="${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}"
+X86SIM_APPIMAGE="${X86SIM_APPIMAGE:-$HOME/.local/share/x86sim/x86sim.AppImage}"
+FLUTTER_HOME="${FLUTTER_HOME:-$HOME/flutter}"
+
+if [ -z "${FLUTTER:-}" ]; then
+  if command -v flutter >/dev/null 2>&1; then
+    FLUTTER="$(command -v flutter)"
+  elif [ -x "$FLUTTER_HOME/bin/flutter" ]; then
+    FLUTTER="$FLUTTER_HOME/bin/flutter"
+  fi
+fi
+
+QEMU_DEPS="${X86SIM_QEMU_DEPS:-$HOME/.local/lib/qemu-deps}"
+if [ -d "$QEMU_DEPS" ]; then
+  export LD_LIBRARY_PATH="$QEMU_DEPS"
+fi
+export FLUTTER
+
+usage() {
+  cat <<'EOF'
+Usage:
+  simbox-flutter-debug [--device NAME] [PROJECT_DIR] [-- FLUTTER_RUN_ARGS...]
+  simbox-flutter-debug --list-devices
+  simbox-flutter-debug --doctor
+  simbox-flutter-debug --help
+
+Examples:
+  simbox-flutter-debug
+  simbox-flutter-debug ~/work/my_app
+  simbox-flutter-debug --device iphone18max ~/work/my_app
+  FLUTTER_X86SIM_DEVICE=iphone13 simbox-flutter-debug ~/work/my_app
+  simbox-flutter-debug --list-devices
+
+Environment:
+  FLUTTER_X86SIM_DEVICE   Device to use when --device is not given.
+  SIMBOX_FLUTTER_ADAPTER_DIR, X86SIM_APPIMAGE, FLUTTER override install paths.
+EOF
+}
+
+die() {
+  printf '[simbox-flutter-debug] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+# Prints one TSV row per device: name<TAB>model<TAB>os<TAB>state
+list_device_rows() {
+  [ -x "$X86SIM_APPIMAGE" ] || return 0
+  timeout 15 "$X86SIM_APPIMAGE" x86sim device list --json 2>/dev/null \
+    | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for phone in data.get("phones", []):
+    name = phone.get("name") or ""
+    if not name:
+        continue
+    print("\t".join([
+        name,
+        phone.get("model") or "",
+        phone.get("os") or "",
+        phone.get("state") or "unknown",
+    ]))
+' 2>/dev/null || true
+}
+
+print_devices() {
+  local selected="${1:-}"
+  local rows name model os state marker
+  rows="$(list_device_rows)"
+  if [ -z "$rows" ]; then
+    printf 'No x86sim iOS devices detected.\n' >&2
+    printf 'Create or boot one with simbox, then run: ./install.sh\n' >&2
+    return 1
+  fi
+
+  printf '%-24s %-24s %-12s %s\n' 'DEVICE ID' 'MODEL' 'OS' 'STATE'
+  while IFS=$'\t' read -r name model os state; do
+    marker=''
+    [ "$name" = "$selected" ] && marker='  <-- selected'
+    printf '%-24s %-24s %-12s %s%s\n' "$name" "$model" "$os" "$state" "$marker"
+  done <<< "$rows"
+}
+
+device_exists() {
+  local wanted="$1" rows name _rest
+  rows="$(list_device_rows)"
+  while IFS=$'\t' read -r name _rest; do
+    [ "$name" = "$wanted" ] && return 0
+  done <<< "$rows"
+  return 1
+}
+
+select_device_interactively() {
+  local rows name model os state
+  local -a names=()
+  rows="$(list_device_rows)"
+  while IFS=$'\t' read -r name model os state; do
+    names+=("$name")
+  done <<< "$rows"
+
+  printf 'Available x86sim devices:\n' >&2
+  local i=1
+  for name in "${names[@]}"; do
+    printf '  %d) %s\n' "$i" "$name" >&2
+    i=$((i + 1))
+  done
+
+  local choice
+  read -r -p 'Select device number: ' choice < /dev/tty
+  case "$choice" in
+    ''|*[!0-9]*) die "Invalid selection: $choice" ;;
+  esac
+  if [ "$choice" -lt 1 ] || [ "$choice" -gt "${#names[@]}" ]; then
+    die "Selection out of range: $choice"
+  fi
+  printf '%s' "${names[$((choice - 1))]}"
+}
+
+resolve_device() {
+  local explicit="${1:-}"
+  local rows count first
+  rows="$(list_device_rows)"
+  if [ -z "$rows" ]; then
+    printf 'No x86sim iOS devices detected.\n' >&2
+    printf 'Create or boot a simulator, then run ./install.sh to register it with Flutter.\n' >&2
+    exit 1
+  fi
+
+  count="$(printf '%s\n' "$rows" | wc -l)"
+  first="$(printf '%s\n' "$rows" | head -n 1 | cut -f1)"
+
+  if [ -n "$explicit" ]; then
+    if ! device_exists "$explicit"; then
+      printf 'Device not found: %s\n\n' "$explicit" >&2
+      print_devices >&2
+      exit 1
+    fi
+    printf '%s' "$explicit"
+    return 0
+  fi
+
+  if [ -n "${FLUTTER_X86SIM_DEVICE:-}" ]; then
+    if ! device_exists "$FLUTTER_X86SIM_DEVICE"; then
+      printf 'FLUTTER_X86SIM_DEVICE device not found: %s\n\n' "$FLUTTER_X86SIM_DEVICE" >&2
+      print_devices >&2
+      exit 1
+    fi
+    printf '%s' "$FLUTTER_X86SIM_DEVICE"
+    return 0
+  fi
+
+  if [ "$count" -eq 1 ]; then
+    printf '%s' "$first"
+    return 0
+  fi
+
+  if [ -t 0 ] && [ -t 1 ]; then
+    select_device_interactively
+    return 0
+  fi
+
+  printf 'Multiple x86sim devices found; choose one:\n\n' >&2
+  print_devices >&2
+  printf '\nRe-run with: simbox-flutter-debug --device <name> [project]\n' >&2
+  exit 2
+}
+
+PROJECT_DIR=''
+EXPLICIT_DEVICE=''
+LIST_ONLY=0
+DOCTOR_ONLY=0
+FLUTTER_RUN_ARGS=()
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --device)
+      [ "$#" -ge 2 ] || die '--device requires a device name'
+      EXPLICIT_DEVICE="$2"
+      shift 2
+      ;;
+    --device=*)
+      EXPLICIT_DEVICE="${1#--device=}"
+      shift
+      ;;
+    --list-devices)
+      LIST_ONLY=1
+      shift
+      ;;
+    --doctor)
+      DOCTOR_ONLY=1
+      shift
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      FLUTTER_RUN_ARGS=("$@")
+      break
+      ;;
+    -*)
+      die "Unknown option: $1 (try --help)"
+      ;;
+    *)
+      [ -z "$PROJECT_DIR" ] || die "Unexpected extra argument: $1"
+      PROJECT_DIR="$1"
+      shift
+      ;;
+  esac
+done
+
+if [ "$LIST_ONLY" -eq 1 ]; then
+  print_devices "${EXPLICIT_DEVICE:-${FLUTTER_X86SIM_DEVICE:-}}"
+  exit 0
+fi
+
+if [ "$DOCTOR_ONLY" -eq 1 ]; then
+  if command -v simbox-flutter-doctor >/dev/null 2>&1; then
+    exec simbox-flutter-doctor
+  elif [ -x "$HOME/.local/bin/simbox-flutter-doctor" ]; then
+    exec "$HOME/.local/bin/simbox-flutter-doctor"
+  elif [ -x "$(dirname "$0")/simbox-flutter-doctor" ]; then
+    exec "$(dirname "$0")/simbox-flutter-doctor"
+  else
+    die 'simbox-flutter-doctor was not found; run ./install.sh first'
+  fi
+fi
+
+[ -n "${FLUTTER:-}" ] && [ -x "$FLUTTER" ] || die "Flutter executable not found. Set FLUTTER or install Flutter at ~/flutter."
+[ -x "$X86SIM_APPIMAGE" ] || die "x86sim AppImage not found: $X86SIM_APPIMAGE"
+[ -x "$ADAPTER_DIR/run_debug.sh" ] || die "Adapter hooks not installed at $ADAPTER_DIR. Run ./install.sh from a clone of this repository."
+
+PROJECT_DIR="${PROJECT_DIR:-$PWD}"
+mkdir -p "$PROJECT_DIR" 2>/dev/null || true
+cd "$PROJECT_DIR" || die "Cannot enter project directory: $PROJECT_DIR"
+PROJECT_DIR="$PWD"
+
+[ -f "$PROJECT_DIR/pubspec.yaml" ] || die "Not a Flutter project (pubspec.yaml missing): $PROJECT_DIR"
+
+DEVICE="$(resolve_device "$EXPLICIT_DEVICE")"
+export FLUTTER_X86SIM_DEVICE="$DEVICE"
+
+printf '[simbox-flutter-debug] Using device: %s\n' "$DEVICE"
+printf '[simbox-flutter-debug] Project: %s\n' "$PROJECT_DIR"
+
+# Flutter invokes the installed custom-device hooks. This is IDE-independent:
+# RSCode/VS Code use the generated Flutter custom devices, while the terminal
+# uses the same registered device directly.
+exec "$FLUTTER" run --device-timeout=60 -d "$DEVICE" "${FLUTTER_RUN_ARGS[@]}"

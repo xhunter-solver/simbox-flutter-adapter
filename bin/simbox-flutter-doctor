@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# simbox-flutter-doctor: verify the global Flutter/x86sim adapter setup.
+set -u
+
+export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+ADAPTER_DIR="${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}"
+X86SIM_APPIMAGE="${X86SIM_APPIMAGE:-$HOME/.local/share/x86sim/x86sim.AppImage}"
+SIMBOX="${SIMBOX:-$HOME/.local/bin/simbox}"
+FLUTTER_HOME="${FLUTTER_HOME:-$HOME/flutter}"
+QEMU_DEPS="${X86SIM_QEMU_DEPS:-$HOME/.local/lib/qemu-deps}"
+
+if [ -z "${FLUTTER:-}" ]; then
+  if command -v flutter >/dev/null 2>&1; then
+    FLUTTER="$(command -v flutter)"
+  elif [ -x "$FLUTTER_HOME/bin/flutter" ]; then
+    FLUTTER="$FLUTTER_HOME/bin/flutter"
+  fi
+fi
+
+FAILURES=0
+WARNINGS=0
+pass() { printf '[PASS] %s\n' "$1"; }
+warn() { printf '[WARN] %s\n' "$1"; WARNINGS=$((WARNINGS + 1)); }
+fail() { printf '[FAIL] %s\n' "$1"; FAILURES=$((FAILURES + 1)); }
+
+printf 'simbox-flutter-doctor\n'
+printf '=====================\n\n'
+
+if [ "$(uname -s)" = 'Linux' ]; then
+  pass "Linux host detected"
+else
+  fail "This adapter targets Linux hosts"
+fi
+
+command -v bash >/dev/null 2>&1 && pass 'bash found' || fail 'bash not found'
+command -v python3 >/dev/null 2>&1 && pass 'python3 found' || fail 'python3 not found (required by adapter hooks)'
+command -v timeout >/dev/null 2>&1 && pass 'timeout found' || fail 'timeout not found'
+command -v flock >/dev/null 2>&1 && pass 'flock found' || fail 'flock not found'
+
+if [ -n "${FLUTTER:-}" ] && [ -x "$FLUTTER" ]; then
+  pass "Flutter executable: $FLUTTER"
+  "$FLUTTER" --version 2>/dev/null | head -n 1 | sed 's/^/       /' || true
+else
+  fail 'Flutter executable not found (set FLUTTER or install ~/flutter)'
+fi
+
+if [ -x "$SIMBOX" ]; then
+  pass "simbox wrapper: $SIMBOX"
+else
+  warn "simbox wrapper not found at $SIMBOX"
+fi
+
+if [ -x "$X86SIM_APPIMAGE" ]; then
+  pass "x86sim AppImage: $X86SIM_APPIMAGE"
+else
+  fail "x86sim AppImage not found: $X86SIM_APPIMAGE"
+fi
+
+if [ -d "$QEMU_DEPS" ]; then
+  pass "QEMU runtime libraries: $QEMU_DEPS"
+else
+  warn "QEMU runtime libraries not found at $QEMU_DEPS"
+fi
+
+for hook in common.sh ping.sh post_build.sh install.sh uninstall.sh run_debug.sh; do
+  if [ -x "$ADAPTER_DIR/$hook" ]; then
+    pass "Adapter hook: $hook"
+  elif [ -f "$ADAPTER_DIR/$hook" ]; then
+    warn "Adapter hook exists but is not executable: $hook"
+  else
+    fail "Adapter hook missing: $ADAPTER_DIR/$hook"
+  fi
+  if [ -f "$ADAPTER_DIR/$hook" ]; then
+    bash -n "$ADAPTER_DIR/$hook" 2>/dev/null \
+      && pass "Syntax OK: $hook" \
+      || fail "Syntax error: $hook"
+  fi
+done
+
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/flutter/custom_devices.json"
+if [ -f "$CONFIG_FILE" ]; then
+  pass "Flutter custom-device config: $CONFIG_FILE"
+  python3 - "$CONFIG_FILE" <<'PY' && pass 'custom_devices.json is valid JSON' || fail 'custom_devices.json is not valid JSON'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    json.load(handle)
+PY
+else
+  warn "Flutter custom-device config not found; run ./install.sh"
+fi
+
+if [ -x "$X86SIM_APPIMAGE" ]; then
+  if [ -d "$QEMU_DEPS" ]; then
+    export LD_LIBRARY_PATH="$QEMU_DEPS"
+  fi
+  printf '\nDetected x86sim devices:\n'
+  DEVICE_ROWS="$(
+    timeout 15 "$X86SIM_APPIMAGE" x86sim device list --json 2>/dev/null \
+      | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(1)
+phones = data.get("phones", [])
+if not phones:
+    raise SystemExit(2)
+for phone in phones:
+    print("{name}\t{model}\t{os}\t{state}\thome={home}\tresponsive={responsive}".format(
+        name=phone.get("name", ""),
+        model=phone.get("model", ""),
+        os=phone.get("os", ""),
+        state=phone.get("state", "unknown"),
+        home=bool(phone.get("home")),
+        responsive=bool(phone.get("responsive")),
+    ))
+' 2>/dev/null
+  )"
+  ROWS_RC=$?
+  if [ "$ROWS_RC" -eq 0 ] && [ -n "$DEVICE_ROWS" ]; then
+    printf '%s\n' "$DEVICE_ROWS"
+    pass 'x86sim device list responds'
+  elif [ "$ROWS_RC" -eq 2 ]; then
+    warn 'No x86sim devices are currently detected'
+  else
+    fail 'Could not read x86sim device list'
+  fi
+fi
+
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) pass 'HOME/.local/bin is in PATH' ;;
+  *) warn 'HOME/.local/bin is not in PATH; simbox-flutter-debug may not be found by name' ;;
+esac
+
+printf '\nSummary: %d failure(s), %d warning(s)\n' "$FAILURES" "$WARNINGS"
+[ "$FAILURES" -eq 0 ]
