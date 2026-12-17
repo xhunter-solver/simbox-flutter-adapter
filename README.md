@@ -173,6 +173,7 @@ Engine-only notices that would flood the Debug Console are filtered out.
 
 ```text
 simbox-flutter-adapter/
+├── .github/workflows/release.yml  # creates a GitHub release for each v* tag
 ├── LICENSE
 ├── README.md
 ├── install.sh                 # global installer and device registration
