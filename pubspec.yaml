@@ -1,0 +1,21 @@
+name: simbox_flutter_adapter
+description: Flutter plugin for iOS debugging on Linux using x86sim simulator with RSCode support
+version: 1.0.0+1
+publish_to: 'none'
+
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+  flutter: ">=3.16.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.6
+
+flutter:
+  uses-material-design: true
+
+  # Register the custom device configuration that Flutter's
+  # enable-custom-devices mechanism will pick up
+  assets:
+    - assets/custom_devices.json
