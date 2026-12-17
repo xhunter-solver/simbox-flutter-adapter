@@ -40,6 +40,7 @@ case "${1:-}" in
 esac
 
 for file in "$ADAPTER_SRC/common.sh" "$ADAPTER_SRC/command-common.sh" "$ADAPTER_SRC/refresh-registry.sh" \
+            "$ADAPTER_SRC/flavor.sh" "$ADAPTER_SRC/signing.sh" \
             "$ADAPTER_SRC/ping.sh" "$ADAPTER_SRC/post_build.sh" \
             "$ADAPTER_SRC/install.sh" "$ADAPTER_SRC/uninstall.sh" "$ADAPTER_SRC/run_debug.sh" \
             "$BIN_SRC/simbox-flutter-debug" "$BIN_SRC/simbox-flutter-doctor" \

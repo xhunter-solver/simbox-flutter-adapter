@@ -27,6 +27,11 @@ Usage:
 
 Options:
   --output PATH        Copy the finished IPA to PATH (file or directory)
+  --flavor NAME        Build an Xcode scheme flavor (validated against the project's schemes)
+  --export-options PATH
+                       ExportOptions plist for the ship step (sets ASC_EXPORT_OPTIONS)
+  --team TEAM_ID       Expected signing team; validated against the detected team
+  --validate-signing   Run the signing preflight only (no build)
   --ship               Sign and validate with `simbox dev flutter ship`
   --upload             With --ship, upload the signed IPA to TestFlight
   --define KEY=VALUE   Dart define for a normal build (repeatable)
@@ -41,6 +46,8 @@ Examples:
   simbox-flutter-build-ipa ~/work/my_flutter_app
   simbox-flutter-build-ipa ~/work/my_flutter_app --output ~/dist/
   simbox-flutter-build-ipa ~/work/my_flutter_app --define ENV=prod
+  simbox-flutter-build-ipa ~/work/my_flutter_app --flavor dev
+  simbox-flutter-build-ipa --validate-signing ~/work/my_flutter_app
   simbox-flutter-build-ipa --ship ~/work/my_flutter_app
 EOF
 }
@@ -50,12 +57,31 @@ die() {
   exit 1
 }
 
+die_usage() {
+  printf '[simbox-flutter-build-ipa] ERROR: %s\n' "$*" >&2
+  exit 2
+}
+
+# --help must work even if the adapter libraries or simbox are missing.
+for _arg in "$@"; do
+  case "$_arg" in
+    --help|-h) usage; exit 0 ;;
+  esac
+done
+
 PROJECT_DIR=''
 OUTPUT_PATH=''
 SHIP=0
 UPLOAD=0
 TIMEOUT=1800
 DEFINE_ARGS=()
+FLAVOR_VALUE=''
+FLAVOR_SET=0
+EXPORT_OPTIONS_PATH=''
+EXPORT_OPTIONS_SET=0
+TEAM_ID=''
+TEAM_SET=0
+VALIDATE_SIGNING=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -66,6 +92,43 @@ while [ "$#" -gt 0 ]; do
       ;;
     --output=*)
       OUTPUT_PATH="${1#--output=}"
+      shift
+      ;;
+    --flavor)
+      [ "$#" -ge 2 ] || die '--flavor requires a name'
+      FLAVOR_VALUE="$2"
+      FLAVOR_SET=1
+      shift 2
+      ;;
+    --flavor=*)
+      FLAVOR_VALUE="${1#--flavor=}"
+      FLAVOR_SET=1
+      shift
+      ;;
+    --export-options)
+      [ "$#" -ge 2 ] || die '--export-options requires a path'
+      EXPORT_OPTIONS_PATH="$2"
+      EXPORT_OPTIONS_SET=1
+      shift 2
+      ;;
+    --export-options=*)
+      EXPORT_OPTIONS_PATH="${1#--export-options=}"
+      EXPORT_OPTIONS_SET=1
+      shift
+      ;;
+    --team)
+      [ "$#" -ge 2 ] || die '--team requires a team ID'
+      TEAM_ID="$2"
+      TEAM_SET=1
+      shift 2
+      ;;
+    --team=*)
+      TEAM_ID="${1#--team=}"
+      TEAM_SET=1
+      shift
+      ;;
+    --validate-signing)
+      VALIDATE_SIGNING=1
       shift
       ;;
     --ship)
@@ -114,27 +177,171 @@ case "$TIMEOUT" in
   ''|*[!0-9]*) die "--timeout must be a positive integer: $TIMEOUT" ;;
 esac
 
+if [ "$FLAVOR_SET" -eq 1 ]; then
+  if [ -z "$FLAVOR_VALUE" ]; then
+    die '--flavor requires a non-empty name'
+  fi
+  if [[ "$FLAVOR_VALUE" =~ [[:space:]] ]]; then
+    die "--flavor must not contain whitespace or newlines: $FLAVOR_VALUE"
+  fi
+fi
+
+if [ "$SHIP" -eq 1 ] && [ "$FLAVOR_SET" -eq 1 ]; then
+  die_usage "--flavor is not supported with --ship: x86sim's ship flow does not select a Flutter scheme. Build the flavored IPA first, then ship the built artifact."
+fi
+
+if [ "$EXPORT_OPTIONS_SET" -eq 1 ] && [ "$SHIP" -ne 1 ]; then
+  die_usage '--export-options is only supported with --ship'
+fi
+
+if [ "$TEAM_SET" -eq 1 ]; then
+  if ! [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+    die "invalid team ID (expected 10 uppercase letters/digits): $TEAM_ID"
+  fi
+  if [ "$SHIP" -ne 1 ] && [ "$VALIDATE_SIGNING" -ne 1 ]; then
+    die_usage '--team is only supported with --ship or --validate-signing'
+  fi
+fi
+
 if [ "$SHIP" -eq 1 ] && [ "${#DEFINE_ARGS[@]}" -gt 0 ]; then
   die '--define is supported by normal builds, not by --ship'
 fi
 
-[ -x "$SIMBOX" ] || die "simbox executable not found: $SIMBOX (set SIMBOX to override)"
+# Source the flavor helpers from the installed adapter first, then from a
+# repository checkout. A missing library is handled after parsing so --help
+# and unrelated modes continue to work.
+INSTALLED_ADAPTER_DIR="${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}"
+INSTALLED_FLAVOR_FILE="$INSTALLED_ADAPTER_DIR/flavor.sh"
+REPO_FLAVOR_FILE="$(dirname "$0")/../adapter/flavor.sh"
+if [ -f "$INSTALLED_FLAVOR_FILE" ]; then
+  # shellcheck source=/dev/null
+  . "$INSTALLED_FLAVOR_FILE"
+elif [ -f "$REPO_FLAVOR_FILE" ]; then
+  # shellcheck source=/dev/null
+  . "$REPO_FLAVOR_FILE"
+fi
+if ! declare -F simbox_flutter_validate_flavor >/dev/null 2>&1; then
+  simbox_flutter_validate_flavor() {
+    printf 'flavor checks unavailable; run ./install.sh\n' >&2
+    return 1
+  }
+fi
+
+# Signing helpers are optional for normal builds. --ship warns and continues
+# when they are unavailable, while --validate-signing reports an error.
+INSTALLED_SIGNING_FILE="$INSTALLED_ADAPTER_DIR/signing.sh"
+REPO_SIGNING_FILE="$(dirname "$0")/../adapter/signing.sh"
+if [ -f "$INSTALLED_SIGNING_FILE" ]; then
+  # shellcheck source=/dev/null
+  . "$INSTALLED_SIGNING_FILE"
+elif [ -f "$REPO_SIGNING_FILE" ]; then
+  # shellcheck source=/dev/null
+  . "$REPO_SIGNING_FILE"
+fi
+SIGNING_AVAILABLE=0
+if declare -F simbox_flutter_signing_preflight >/dev/null 2>&1; then
+  SIGNING_AVAILABLE=1
+fi
+
+ORIGINAL_DIR="$PWD"
+if [ "$EXPORT_OPTIONS_SET" -eq 1 ]; then
+  [ -n "$EXPORT_OPTIONS_PATH" ] || die '--export-options requires a path'
+  case "$EXPORT_OPTIONS_PATH" in
+    /*) ;;
+    *) EXPORT_OPTIONS_PATH="$ORIGINAL_DIR/$EXPORT_OPTIONS_PATH" ;;
+  esac
+  [ -f "$EXPORT_OPTIONS_PATH" ] || die "ExportOptions file not found: $EXPORT_OPTIONS_PATH"
+  if [ "$SIGNING_AVAILABLE" -eq 1 ] \
+    && declare -F simbox_flutter_parse_export_options >/dev/null 2>&1; then
+    simbox_flutter_parse_export_options "$EXPORT_OPTIONS_PATH" >/dev/null \
+      || die "Invalid ExportOptions plist: $EXPORT_OPTIONS_PATH"
+  fi
+fi
 
 PROJECT_DIR="${PROJECT_DIR:-$PWD}"
+[ -d "$PROJECT_DIR" ] || die "Project directory not found: $PROJECT_DIR"
 cd "$PROJECT_DIR" || die "Cannot enter project directory: $PROJECT_DIR"
 PROJECT_DIR="$PWD"
 [ -f "$PROJECT_DIR/pubspec.yaml" ] || die "Not a Flutter project (pubspec.yaml missing): $PROJECT_DIR"
+
+if [ "$FLAVOR_SET" -eq 1 ]; then
+  FLAVOR_ERROR=''
+  if ! FLAVOR_ERROR="$(simbox_flutter_validate_flavor "$PROJECT_DIR" "$FLAVOR_VALUE" 2>&1)"; then
+    printf '%s\n' "$FLAVOR_ERROR" >&2
+    exit 1
+  fi
+fi
+
+SIGNING_PREFLIGHT_RC=0
+run_signing_preflight() {
+  local detected_team
+
+  unset SIMBOX_FLUTTER_SIGNING_TEAM
+  if [ "$TEAM_SET" -eq 1 ]; then
+    export SIMBOX_FLUTTER_EXPECTED_TEAM="$TEAM_ID"
+  else
+    unset SIMBOX_FLUTTER_EXPECTED_TEAM
+  fi
+
+  SIGNING_PREFLIGHT_RC=0
+  if [ "$EXPORT_OPTIONS_SET" -eq 1 ]; then
+    simbox_flutter_signing_preflight "$PROJECT_DIR" "$EXPORT_OPTIONS_PATH" \
+      || SIGNING_PREFLIGHT_RC=$?
+  else
+    simbox_flutter_signing_preflight "$PROJECT_DIR" \
+      || SIGNING_PREFLIGHT_RC=$?
+  fi
+
+  detected_team="${SIMBOX_FLUTTER_SIGNING_TEAM:-}"
+  if [ "$TEAM_SET" -eq 1 ] && [ -n "$detected_team" ] \
+    && [ "$TEAM_ID" != "$detected_team" ]; then
+    die "signing team mismatch: expected $TEAM_ID, detected $detected_team"
+  fi
+
+  return "$SIGNING_PREFLIGHT_RC"
+}
+
+if [ "$VALIDATE_SIGNING" -eq 1 ]; then
+  if [ "$SIGNING_AVAILABLE" -ne 1 ]; then
+    die 'signing checks unavailable; run ./install.sh'
+  fi
+
+  run_signing_preflight || :
+  exit "$SIGNING_PREFLIGHT_RC"
+fi
+
+if [ "$VALIDATE_SIGNING" -ne 1 ]; then
+  [ -x "$SIMBOX" ] || die "simbox executable not found: $SIMBOX (set SIMBOX to override)"
+fi
 
 printf '[simbox-flutter-build-ipa] Project: %s\n' "$PROJECT_DIR"
 
 if [ "$SHIP" -eq 1 ]; then
   SHIP_ARGS=()
   [ "$UPLOAD" -eq 1 ] && SHIP_ARGS+=(--upload)
+
+  if [ "$SIGNING_AVAILABLE" -eq 1 ]; then
+    run_signing_preflight || :
+    if [ "$SIGNING_PREFLIGHT_RC" -ne 0 ]; then
+      die "signing preflight failed (exit $SIGNING_PREFLIGHT_RC)"
+    fi
+  else
+    printf '[simbox-flutter-build-ipa] WARNING: signing checks unavailable; run ./install.sh; continuing without the signing preflight.\n' >&2
+  fi
+
   printf '[simbox-flutter-build-ipa] Signing and validating IPA with simbox...\n'
-  timeout "$TIMEOUT" "$SIMBOX" dev flutter ship "${SHIP_ARGS[@]}" --timeout "$TIMEOUT" "$PROJECT_DIR"
+  if [ "$EXPORT_OPTIONS_SET" -eq 1 ]; then
+    ASC_EXPORT_OPTIONS="$EXPORT_OPTIONS_PATH" timeout "$TIMEOUT" "$SIMBOX" dev flutter ship "${SHIP_ARGS[@]}" --timeout "$TIMEOUT" "$PROJECT_DIR"
+  else
+    timeout "$TIMEOUT" "$SIMBOX" dev flutter ship "${SHIP_ARGS[@]}" --timeout "$TIMEOUT" "$PROJECT_DIR"
+  fi
 else
   printf '[simbox-flutter-build-ipa] Building iOS IPA with simbox...\n'
-  timeout "$TIMEOUT" "$SIMBOX" dev flutter build "${DEFINE_ARGS[@]}" --timeout "$TIMEOUT" "$PROJECT_DIR"
+  if [ "$FLAVOR_SET" -eq 1 ]; then
+    FLAVOR="$FLAVOR_VALUE" timeout "$TIMEOUT" "$SIMBOX" dev flutter build "${DEFINE_ARGS[@]}" --timeout "$TIMEOUT" "$PROJECT_DIR"
+  else
+    timeout "$TIMEOUT" "$SIMBOX" dev flutter build "${DEFINE_ARGS[@]}" --timeout "$TIMEOUT" "$PROJECT_DIR"
+  fi
 fi
 
 DEFAULT_IPA="$PROJECT_DIR/build/ios-linux/Runner.ipa"
@@ -164,10 +371,31 @@ PY
 
 FINAL_PATH="$IPA_PATH"
 if [ -n "$OUTPUT_PATH" ]; then
+  OUTPUT_IS_DIR=0
   case "$OUTPUT_PATH" in
-    */) FINAL_PATH="$OUTPUT_PATH/$(basename "$IPA_PATH")" ;;
-    *) FINAL_PATH="$OUTPUT_PATH" ;;
+    */) OUTPUT_IS_DIR=1 ;;
+    *)
+      if [ -d "$OUTPUT_PATH" ]; then
+        OUTPUT_IS_DIR=1
+      fi
+      ;;
   esac
+
+  if [ "$OUTPUT_IS_DIR" -eq 1 ]; then
+    OUTPUT_DIR="${OUTPUT_PATH%/}"
+    [ -n "$OUTPUT_DIR" ] || OUTPUT_DIR='/'
+    if [ "$FLAVOR_SET" -eq 1 ]; then
+      declare -F simbox_flutter_flavor_filename_suffix >/dev/null 2>&1 \
+        || die 'flavor filename checks unavailable; run ./install.sh'
+      FLAVOR_SUFFIX="$(simbox_flutter_flavor_filename_suffix "$FLAVOR_VALUE")"
+      FINAL_PATH="$OUTPUT_DIR/Runner-${FLAVOR_SUFFIX}.ipa"
+    else
+      FINAL_PATH="$OUTPUT_DIR/$(basename "$IPA_PATH")"
+    fi
+  else
+    FINAL_PATH="$OUTPUT_PATH"
+  fi
+
   mkdir -p "$(dirname "$FINAL_PATH")"
   if [ "$FINAL_PATH" != "$IPA_PATH" ]; then
     cp "$IPA_PATH" "$FINAL_PATH"

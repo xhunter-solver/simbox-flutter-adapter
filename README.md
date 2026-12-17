@@ -35,6 +35,8 @@ Install it once for your Linux user account, then run any Flutter project from t
 - **Develop Flutter iOS apps entirely on Linux** — build, install, launch, and debug your app in simbox without switching to a Mac.
 - **Run any Flutter project** — use one global command from any project directory, with no pub dependency and no project edits.
 - **Build an iOS IPA** — produce a `.ipa` through simbox, optionally sign and validate it with `--ship`.
+- **Build flavored apps** — select an Xcode scheme from the Flutter project's own Xcode project for IPA or simulator builds.
+- **Run a signing preflight** — check your Apple Developer and App Store Connect setup before starting a release build.
 - **Build a simulator-only app** — `simbox-flutter-build-simulator` builds the app for direct install on a simulator, without packaging an IPA.
 - **Install an existing IPA** — `simbox-flutter-install-ipa` installs a `.ipa` you already have, optionally launching it immediately with `--launch`.
 - **Debug in your IDE** — select a simulator, launch with breakpoints, and continue execution through the normal Flutter debug adapter.
@@ -185,6 +187,39 @@ simbox-flutter-debug --release ~/work/my_flutter_app
 
 Run any command with `--help` for its full options.
 
+## Flavors
+
+Use `--flavor` to select a shared Xcode scheme from the Flutter project's own Xcode project:
+
+```bash
+simbox-flutter-build-ipa --flavor dev ~/work/my_app
+simbox-flutter-build-simulator --flavor dev ~/work/my_app
+```
+
+The flavor must match one of the project's Xcode schemes, which live under `ios/*.xcodeproj/xcshareddata/xcschemes/`. The adapter discovers the schemes before building; if the flavor does not match, it fails early and lists the available schemes. x86sim maps the selected scheme to Flutter's `--flavor` through the `FLAVOR` environment variable. For x86sim builds, the flavor also needs matching build configurations in the Xcode project (for example, `Debug-Dev` for simulator builds and `Release-Dev` for IPAs) — the standard Flutter flavor setup in Xcode.
+
+`--flavor` cannot be combined with `--ship` because x86sim's ship flow does not select a scheme. Build the flavored IPA first.
+
+## Signing
+
+Run a signing preflight without starting a build:
+
+```bash
+simbox-flutter-build-ipa --validate-signing ~/work/my_app
+simbox-flutter-doctor --signing
+```
+
+The `--ship` flow runs the same preflight first, so it stops before a long build when signing is not ready. You can also provide release signing settings explicitly:
+
+```bash
+simbox-flutter-build-ipa --ship --export-options ~/work/my_app/ios/ExportOptions.plist ~/work/my_app
+simbox-flutter-build-ipa --ship --team Y4K75HG3NN ~/work/my_app
+```
+
+The preflight reads your existing Apple Developer sign-in and the `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_PATH`, and `ASC_PROFILE` environment configuration; it never prints credentials.
+
+x86sim's local `TEST` identity is fine for local validation, but Apple rejects it for TestFlight distribution.
+
 ## What you get
 
 | | |
@@ -304,6 +339,8 @@ simbox-flutter-adapter/
 ├── adapter/
 │   ├── common.sh              # paths, device detection, shared helpers
 │   ├── command-common.sh      # shared helpers for the bin/ commands
+│   ├── flavor.sh              # discover and validate Xcode schemes
+│   ├── signing.sh             # signing preflight and ExportOptions parsing
 │   ├── refresh-registry.sh    # sync Flutter's custom_devices.json with detected devices
 │   ├── ping.sh                # device readiness hook
 │   ├── post_build.sh          # iOS simulator build hook
@@ -336,6 +373,8 @@ There is intentionally no adapter `pubspec.yaml` or `pubspec.lock`: this is a ho
 | IDE does not show a newly created device | Run `simbox-flutter-device refresh`, then reload the IDE's Flutter device list (or restart the IDE). |
 | Registry out of sync | Run `simbox-flutter-doctor`, then `simbox-flutter-device refresh`. |
 | Multiple devices exist | Select one with `--device <name>`; the adapter does not guess. |
+| No scheme for `--flavor ...` | Add an Xcode scheme named after the flavor (for example, `Dev`) in `ios/Runner.xcodeproj/xcshareddata/xcschemes/` plus matching build configurations (`Debug-Dev`, `Release-Dev`); an invalid flavor name fails early and lists the available schemes. |
+| Signing preflight fails | Run `simbox-flutter-doctor --signing`; sign in with `x86sim account login` or set the `ASC_*` environment variables. |
 | `simbox-flutter-debug: command not found` | Add `~/.local/bin` to `PATH`. |
 | Flutter or x86sim not found | Run `simbox-flutter-doctor` and set `FLUTTER`, `X86SIM_APPIMAGE`, or `SIMBOX` if needed. |
 

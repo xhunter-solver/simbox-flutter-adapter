@@ -22,8 +22,12 @@ jobs:
           ./install.sh --help
           ./bin/simbox-flutter-debug --help
           ./bin/simbox-flutter-build-ipa --help
+          ./bin/simbox-flutter-build-ipa --help | grep -q -- --flavor
+          ./bin/simbox-flutter-build-ipa --help | grep -q -- --validate-signing
           ./bin/simbox-flutter-device --help
           ./bin/simbox-flutter-build-simulator --help
+          ./bin/simbox-flutter-build-simulator --help | grep -q -- --flavor
           ./bin/simbox-flutter-install-ipa --help
           ./bin/simbox-flutter-logs --help
           ./bin/simbox-flutter-test --help
+          ./bin/simbox-flutter-doctor --help

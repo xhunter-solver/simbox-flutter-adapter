@@ -9,6 +9,76 @@ SIMBOX="${SIMBOX:-$HOME/.local/bin/simbox}"
 FLUTTER_HOME="${FLUTTER_HOME:-$HOME/flutter}"
 QEMU_DEPS="${X86SIM_QEMU_DEPS:-$HOME/.local/lib/qemu-deps}"
 
+usage() {
+  cat <<'EOF'
+Usage: simbox-flutter-doctor [--signing] [--help|-h]
+
+Checks the Flutter/x86sim adapter setup, including installed adapter hooks,
+Flutter configuration, detected devices, and registry consistency.
+
+Options:
+  --signing    Run only the Apple Developer signing preflight checks
+  -h, --help   Show this help and exit
+EOF
+}
+
+case "${1:-}" in
+  --help|-h)
+    usage
+    exit 0
+    ;;
+  --signing)
+    if [ "$#" -ne 1 ]; then
+      printf 'Unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+    fi
+
+    printf 'simbox-flutter-doctor (signing)\n'
+    printf '===========================\n\n'
+
+    INSTALLED_SIGNING="${SIMBOX_FLUTTER_ADAPTER_DIR:-$HOME/.local/share/flutter-x86sim-adapter}/signing.sh"
+    REPOSITORY_SIGNING="$(dirname "$0")/../adapter/signing.sh"
+    if [ -f "$INSTALLED_SIGNING" ]; then
+      SIGNING_SCRIPT="$INSTALLED_SIGNING"
+    elif [ -f "$REPOSITORY_SIGNING" ]; then
+      SIGNING_SCRIPT="$REPOSITORY_SIGNING"
+    else
+      printf 'simbox-flutter-doctor: ERROR: signing checks unavailable; run ./install.sh\n' >&2
+      exit 1
+    fi
+
+    if ! . "$SIGNING_SCRIPT"; then
+      printf 'simbox-flutter-doctor: ERROR: could not load signing checks from %s\n' "$SIGNING_SCRIPT" >&2
+      exit 1
+    fi
+    if ! command -v simbox_flutter_signing_preflight >/dev/null 2>&1; then
+      printf 'simbox-flutter-doctor: ERROR: signing checks unavailable; run ./install.sh\n' >&2
+      exit 1
+    fi
+
+    simbox_flutter_signing_preflight
+    SIGNING_RC=$?
+    SIGNING_MODE="${SIMBOX_FLUTTER_SIGNING_MODE:-unknown}"
+    SIGNING_TEAM="${SIMBOX_FLUTTER_SIGNING_TEAM:-unknown}"
+    SIGNING_ERRORS="${SIMBOX_FLUTTER_SIGNING_ERROR_COUNT:-0}"
+
+    if [ "$SIGNING_RC" -eq 0 ]; then
+      printf 'Signing: ready (mode=%s, team=%s)\n' "$SIGNING_MODE" "$SIGNING_TEAM"
+    else
+      printf 'Signing: %s error(s)\n' "$SIGNING_ERRORS"
+    fi
+    exit "$SIGNING_RC"
+    ;;
+  '')
+    ;;
+  *)
+    printf 'Unknown option: %s\n' "$1" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+
 if [ -z "${FLUTTER:-}" ]; then
   if command -v flutter >/dev/null 2>&1; then
     FLUTTER="$(command -v flutter)"
@@ -82,7 +152,7 @@ for new_cmd in device build-simulator install-ipa logs test; do
   fi
 done
 
-for hook in common.sh ping.sh post_build.sh install.sh uninstall.sh run_debug.sh; do
+for hook in common.sh ping.sh post_build.sh install.sh uninstall.sh run_debug.sh flavor.sh signing.sh; do
   if [ -x "$ADAPTER_DIR/$hook" ]; then
     pass "Adapter hook: $hook"
   elif [ -f "$ADAPTER_DIR/$hook" ]; then
