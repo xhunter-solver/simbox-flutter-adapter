@@ -4,7 +4,7 @@
 
 # simbox-flutter-adapter
 
-**Run and debug Flutter iOS apps on Linux — with one command.**
+**The simbox way to run and debug Flutter iOS apps on Linux — with one command.**
 
 [![Tests](https://github.com/xhunter-solver/simbox-flutter-adapter/actions/workflows/tests.yml/badge.svg)](https://github.com/xhunter-solver/simbox-flutter-adapter/actions/workflows/tests.yml)
 [![Stars](https://img.shields.io/github/stars/xhunter-solver/simbox-flutter-adapter?style=flat)](https://github.com/xhunter-solver/simbox-flutter-adapter/stargazers)
@@ -15,9 +15,12 @@
 
 **[Quick start](#quick-start)** · **[Run](#run-your-app)** · **[Devices](#device-selection)** · **[IDE setup](#use-from-an-ide)** · **[How it works](#how-it-works)** · **[Troubleshooting](#troubleshooting)**
 
-<sub>Global adapter for Flutter custom devices · No pub dependency · No project changes</sub>
+<sub>Built for day-to-day Flutter development through simbox · No pub dependency · No project changes</sub>
 
 </div>
+
+> [!IMPORTANT]
+> **If you develop Flutter apps with simbox on Linux, this adapter completes the workflow.** Simbox boots the iOS simulator; this adapter connects Flutter’s build, install, launch, debug, hot-reload, and logging pipeline to it. Install once, select a simulator, and run any Flutter project—no Mac required.
 
 Flutter does not normally provide an iOS simulator workflow on Linux. This adapter bridges that gap with Flutter’s custom-device mechanism: it discovers your x86sim iOS simulators, registers each one with Flutter, builds and installs your app, launches it, and mirrors Dart prints and errors to the terminal or Debug Console.
 
