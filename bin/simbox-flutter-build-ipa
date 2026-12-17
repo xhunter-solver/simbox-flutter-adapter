@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# simbox-flutter-build-ipa: build a Flutter iOS .ipa on Linux through simbox.
+#
+# Default mode runs `simbox dev flutter build`, producing:
+#   <project>/build/ios-linux/Runner.ipa
+#
+# --ship runs `simbox dev flutter ship`, which signs and validates the IPA
+# using your existing simbox/Apple signing setup. Add --upload to also upload
+# the signed IPA to TestFlight.
+set -euo pipefail
+
+export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+
+SIMBOX="${SIMBOX:-$HOME/.local/bin/simbox}"
+QEMU_DEPS="${X86SIM_QEMU_DEPS:-$HOME/.local/lib/qemu-deps}"
+FLUTTER_HOME="${FLUTTER_HOME:-$HOME/flutter}"
+export PATH="$HOME/.local/bin:$FLUTTER_HOME/bin:/usr/local/bin:/usr/bin:/bin${PATH:+:$PATH}"
+if [ -d "$QEMU_DEPS" ]; then
+  export LD_LIBRARY_PATH="$QEMU_DEPS"
+fi
+
+usage() {
+  cat <<'EOF'
+Usage:
+  simbox-flutter-build-ipa [PROJECT_DIR] [options]
+  simbox-flutter-build-ipa --ship [--upload] [PROJECT_DIR]
+
+Options:
+  --output PATH        Copy the finished IPA to PATH (file or directory)
+  --ship               Sign and validate with `simbox dev flutter ship`
+  --upload             With --ship, upload the signed IPA to TestFlight
+  --define KEY=VALUE   Dart define for a normal build (repeatable)
+  --timeout SECONDS    Build timeout (default: 1800)
+  --help               Show this help
+
+Default output:
+  <project>/build/ios-linux/Runner.ipa
+
+Examples:
+  simbox-flutter-build-ipa
+  simbox-flutter-build-ipa ~/work/my_flutter_app
+  simbox-flutter-build-ipa ~/work/my_flutter_app --output ~/dist/
+  simbox-flutter-build-ipa ~/work/my_flutter_app --define ENV=prod
+  simbox-flutter-build-ipa --ship ~/work/my_flutter_app
+EOF
+}
+
+die() {
+  printf '[simbox-flutter-build-ipa] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+PROJECT_DIR=''
+OUTPUT_PATH=''
+SHIP=0
+UPLOAD=0
+TIMEOUT=1800
+DEFINE_ARGS=()
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output)
+      [ "$#" -ge 2 ] || die '--output requires a path'
+      OUTPUT_PATH="$2"
+      shift 2
+      ;;
+    --output=*)
+      OUTPUT_PATH="${1#--output=}"
+      shift
+      ;;
+    --ship)
+      SHIP=1
+      shift
+      ;;
+    --upload)
+      SHIP=1
+      UPLOAD=1
+      shift
+      ;;
+    --define)
+      [ "$#" -ge 2 ] || die '--define requires KEY=VALUE'
+      DEFINE_ARGS+=(--define "$2")
+      shift 2
+      ;;
+    --define=*)
+      DEFINE_ARGS+=(--define "${1#--define=}")
+      shift
+      ;;
+    --timeout)
+      [ "$#" -ge 2 ] || die '--timeout requires seconds'
+      TIMEOUT="$2"
+      shift 2
+      ;;
+    --timeout=*)
+      TIMEOUT="${1#--timeout=}"
+      shift
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    -*)
+      die "Unknown option: $1 (try --help)"
+      ;;
+    *)
+      [ -z "$PROJECT_DIR" ] || die "Unexpected extra argument: $1"
+      PROJECT_DIR="$1"
+      shift
+      ;;
+  esac
+done
+
+case "$TIMEOUT" in
+  ''|*[!0-9]*) die "--timeout must be a positive integer: $TIMEOUT" ;;
+esac
+
+if [ "$SHIP" -eq 1 ] && [ "${#DEFINE_ARGS[@]}" -gt 0 ]; then
+  die '--define is supported by normal builds, not by --ship'
+fi
+
+[ -x "$SIMBOX" ] || die "simbox executable not found: $SIMBOX (set SIMBOX to override)"
+
+PROJECT_DIR="${PROJECT_DIR:-$PWD}"
+cd "$PROJECT_DIR" || die "Cannot enter project directory: $PROJECT_DIR"
+PROJECT_DIR="$PWD"
+[ -f "$PROJECT_DIR/pubspec.yaml" ] || die "Not a Flutter project (pubspec.yaml missing): $PROJECT_DIR"
+
+printf '[simbox-flutter-build-ipa] Project: %s\n' "$PROJECT_DIR"
+
+if [ "$SHIP" -eq 1 ]; then
+  SHIP_ARGS=()
+  [ "$UPLOAD" -eq 1 ] && SHIP_ARGS+=(--upload)
+  printf '[simbox-flutter-build-ipa] Signing and validating IPA with simbox...\n'
+  timeout "$TIMEOUT" "$SIMBOX" dev flutter ship "${SHIP_ARGS[@]}" --timeout "$TIMEOUT" "$PROJECT_DIR"
+else
+  printf '[simbox-flutter-build-ipa] Building iOS IPA with simbox...\n'
+  timeout "$TIMEOUT" "$SIMBOX" dev flutter build "${DEFINE_ARGS[@]}" --timeout "$TIMEOUT" "$PROJECT_DIR"
+fi
+
+DEFAULT_IPA="$PROJECT_DIR/build/ios-linux/Runner.ipa"
+if [ -f "$DEFAULT_IPA" ]; then
+  IPA_PATH="$DEFAULT_IPA"
+else
+  IPA_PATH="$(
+    find "$PROJECT_DIR/build" -type f -name '*.ipa' -printf '%T@ %p\n' 2>/dev/null \
+      | sort -nr | head -n 1 | cut -d' ' -f2-
+  )"
+fi
+[ -n "${IPA_PATH:-}" ] && [ -f "$IPA_PATH" ] || die 'Build reported success but no .ipa file was found under the project build directory.'
+
+python3 - "$IPA_PATH" <<'PY'
+import sys, zipfile
+path = sys.argv[1]
+try:
+    with zipfile.ZipFile(path) as archive:
+        names = set(archive.namelist())
+except Exception as exc:
+    raise SystemExit(f'Invalid IPA (not a readable zip): {exc}')
+required = 'Payload/Runner.app/Runner'
+if required not in names:
+    raise SystemExit(f'Invalid IPA (missing {required})')
+print(f'[simbox-flutter-build-ipa] Verified IPA structure ({len(names)} entries)')
+PY
+
+FINAL_PATH="$IPA_PATH"
+if [ -n "$OUTPUT_PATH" ]; then
+  case "$OUTPUT_PATH" in
+    */) FINAL_PATH="$OUTPUT_PATH/$(basename "$IPA_PATH")" ;;
+    *) FINAL_PATH="$OUTPUT_PATH" ;;
+  esac
+  mkdir -p "$(dirname "$FINAL_PATH")"
+  if [ "$FINAL_PATH" != "$IPA_PATH" ]; then
+    cp "$IPA_PATH" "$FINAL_PATH"
+  fi
+fi
+
+printf '[simbox-flutter-build-ipa] IPA ready: %s\n' "$FINAL_PATH"
+printf '[simbox-flutter-build-ipa] Size: %s bytes\n' "$(stat -c%s "$FINAL_PATH")"
+if command -v sha256sum >/dev/null 2>&1; then
+  printf '[simbox-flutter-build-ipa] SHA256: %s\n' "$(sha256sum "$FINAL_PATH" | awk '{print $1}')"
+fi

@@ -62,6 +62,18 @@ else
   warn "QEMU runtime libraries not found at $QEMU_DEPS"
 fi
 
+if [ -x "$SIMBOX" ] && timeout 15 "$SIMBOX" dev flutter build --help >/dev/null 2>&1; then
+  pass 'simbox Flutter IPA build command available'
+else
+  warn 'simbox Flutter IPA build command not available'
+fi
+
+if [ -x "$HOME/.local/bin/simbox-flutter-build-ipa" ]; then
+  pass 'Installed command: simbox-flutter-build-ipa'
+else
+  warn 'simbox-flutter-build-ipa not installed; run ./install.sh'
+fi
+
 for hook in common.sh ping.sh post_build.sh install.sh uninstall.sh run_debug.sh; do
   if [ -x "$ADAPTER_DIR/$hook" ]; then
     pass "Adapter hook: $hook"

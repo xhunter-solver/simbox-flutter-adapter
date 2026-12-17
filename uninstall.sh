@@ -28,7 +28,7 @@ case "$ADAPTER_DIR" in
     ;;
 esac
 
-rm -f "$BIN_DIR/simbox-flutter-debug" "$BIN_DIR/simbox-flutter-doctor"
+rm -f "$BIN_DIR/simbox-flutter-debug" "$BIN_DIR/simbox-flutter-doctor" "$BIN_DIR/simbox-flutter-build-ipa"
 
 if [ -f "$CONFIG_FILE" ]; then
   ADAPTER_DIR="$ADAPTER_DIR" CONFIG_FILE="$CONFIG_FILE" python3 <<'PY'

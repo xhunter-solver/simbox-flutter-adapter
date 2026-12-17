@@ -41,7 +41,8 @@ esac
 
 for file in "$ADAPTER_SRC/common.sh" "$ADAPTER_SRC/ping.sh" "$ADAPTER_SRC/post_build.sh" \
             "$ADAPTER_SRC/install.sh" "$ADAPTER_SRC/uninstall.sh" "$ADAPTER_SRC/run_debug.sh" \
-            "$BIN_SRC/simbox-flutter-debug" "$BIN_SRC/simbox-flutter-doctor"; do
+            "$BIN_SRC/simbox-flutter-debug" "$BIN_SRC/simbox-flutter-doctor" \
+            "$BIN_SRC/simbox-flutter-build-ipa"; do
   [ -f "$file" ] || { printf 'Missing source file: %s\n' "$file" >&2; exit 1; }
 done
 
@@ -55,7 +56,8 @@ chmod +x "$ADAPTER_DIR"/*.sh
 printf 'Installing global commands to %s\n' "$BIN_DIR"
 cp "$BIN_SRC/simbox-flutter-debug" "$BIN_DIR/simbox-flutter-debug"
 cp "$BIN_SRC/simbox-flutter-doctor" "$BIN_DIR/simbox-flutter-doctor"
-chmod +x "$BIN_DIR/simbox-flutter-debug" "$BIN_DIR/simbox-flutter-doctor"
+cp "$BIN_SRC/simbox-flutter-build-ipa" "$BIN_DIR/simbox-flutter-build-ipa"
+chmod +x "$BIN_DIR/simbox-flutter-debug" "$BIN_DIR/simbox-flutter-doctor" "$BIN_DIR/simbox-flutter-build-ipa"
 
 export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
 QEMU_DEPS="${X86SIM_QEMU_DEPS:-$HOME/.local/lib/qemu-deps}"
@@ -182,6 +184,7 @@ PY
 printf '\nInstalled:\n'
 printf '  %s/simbox-flutter-debug\n' "$BIN_DIR"
 printf '  %s/simbox-flutter-doctor\n' "$BIN_DIR"
+printf '  %s/simbox-flutter-build-ipa\n' "$BIN_DIR"
 printf '  %s\n' "$ADAPTER_DIR"
 printf '  %s\n' "$CONFIG_FILE"
 

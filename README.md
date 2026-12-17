@@ -13,7 +13,7 @@
 ![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-blue)
 ![Flutter](https://img.shields.io/badge/Flutter-custom%20device-02569B)
 
-**[What you can do](#what-you-can-do-with-this-adapter)** · **[Quick start](#quick-start)** · **[Run](#run-your-app)** · **[Devices](#device-selection)** · **[IDE setup](#use-from-an-ide)** · **[How it works](#how-it-works)** · **[Troubleshooting](#troubleshooting)**
+**[What you can do](#what-you-can-do-with-this-adapter)** · **[Quick start](#quick-start)** · **[Run](#run-your-app)** · **[Build IPA](#build-an-ios-ipa)** · **[Devices](#device-selection)** · **[IDE setup](#use-from-an-ide)** · **[How it works](#how-it-works)** · **[Troubleshooting](#troubleshooting)**
 
 <sub>Built for day-to-day Flutter development through simbox · No pub dependency · No project changes</sub>
 
@@ -30,6 +30,7 @@ Install it once for your Linux user account, then run any Flutter project from t
 
 - **Develop Flutter iOS apps entirely on Linux** — build, install, launch, and debug your app in simbox without switching to a Mac.
 - **Run any Flutter project** — use one global command from any project directory, with no pub dependency and no project edits.
+- **Build an iOS IPA** — produce a `.ipa` through simbox, optionally sign and validate it with `--ship`.
 - **Debug in your IDE** — select a simulator, launch with breakpoints, and continue execution through the normal Flutter debug adapter.
 - **Use hot reload and hot restart** — iterate quickly in the terminal or IDE while developing.
 - **See all output in the Debug Console** — Dart `print`, `debugPrint`, and Flutter errors are mirrored as `flutter: ...` lines.
@@ -89,11 +90,42 @@ Syncing files to device iPhone 18 Pro Max (iOS 27.2)...
 A Dart VM Service on iPhone 18 Pro Max (iOS 27.2) is available at: http://127.0.0.1:...
 ```
 
+## Build an iOS IPA
+
+Build an iOS `.ipa` from the same Linux/simbox setup:
+
+```bash
+# From the Flutter project directory
+simbox-flutter-build-ipa
+
+# Or pass the project path explicitly
+simbox-flutter-build-ipa ~/work/my_flutter_app
+
+# Pass Dart defines and/or copy the result to a chosen location
+simbox-flutter-build-ipa ~/work/my_flutter_app --define ENV=prod --output ~/dist/
+```
+
+Default output:
+
+```text
+<project>/build/ios-linux/Runner.ipa
+```
+
+The command verifies that the output is a readable IPA containing `Payload/Runner.app/Runner`, then prints its size and SHA-256 checksum.
+
+Use `--ship` when you want simbox to sign and validate the release using your existing signing setup:
+
+```bash
+simbox-flutter-build-ipa --ship ~/work/my_flutter_app
+simbox-flutter-build-ipa --ship --upload ~/work/my_flutter_app
+```
+
 ## What you get
 
 | | |
 |---|---|
 | **One global command** | `simbox-flutter-debug` runs any Flutter project on the selected simulator. |
+| **IPA builds** | `simbox-flutter-build-ipa` builds an iOS `.ipa`; `--ship` signs and validates it through simbox. |
 | **No default device** | Select explicitly, interactively, or by environment; a sole detected device is used automatically. |
 | **All detected devices** | The installer registers every x86sim device separately with Flutter. |
 | **IDE-independent** | The same devices work from a terminal and from IDEs that delegate to the Flutter tool. |
@@ -208,6 +240,7 @@ simbox-flutter-adapter/
 │   └── uninstall.sh           # stop previously running app
 ├── bin/
 │   ├── simbox-flutter-debug   # one-command terminal launcher
+│   ├── simbox-flutter-build-ipa  # iOS .ipa builder (optional --ship signing)
 │   └── simbox-flutter-doctor  # setup and device checks
 ├── install.sh                 # global installer
 ├── uninstall.sh               # removes installed adapter files/entries

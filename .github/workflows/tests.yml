@@ -17,9 +17,10 @@ jobs:
         run: |
           bash -n install.sh uninstall.sh \
             bin/simbox-flutter-debug bin/simbox-flutter-doctor \
-            adapter/*.sh
+            bin/simbox-flutter-build-ipa adapter/*.sh
 
       - name: Check CLI help
         run: |
           ./install.sh --help
           ./bin/simbox-flutter-debug --help
+          ./bin/simbox-flutter-build-ipa --help
